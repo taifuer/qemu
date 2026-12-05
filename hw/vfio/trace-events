@@ -147,6 +147,10 @@ vfio_display_edid_update(uint32_t prefx, uint32_t prefy) "%ux%u"
 vfio_display_edid_write_error(void) ""
 
 # migration.c
+vfio_migration_shmem_setup(const char *name, bool source, bool enabled) " (%s) source %d enabled %d"
+vfio_migration_shmem_recover(const char *name, int error, const char *state) " (%s) error %d recover %s"
+vfio_migration_shmem_reuse(const char *name, const char *state) " (%s) reuse session for %s"
+vfio_migration_shmem_transfer(const char *name, bool source, uint64_t size) " (%s) source %d size %"PRIu64
 vfio_load_bufs_thread_start(const char *name) " (%s)"
 vfio_load_bufs_thread_end(const char *name) " (%s)"
 vfio_load_cleanup(const char *name) " (%s)"

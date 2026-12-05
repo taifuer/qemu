@@ -3423,6 +3423,10 @@ bool vfio_pci_config_setup(VFIOPCIDevice *vdev, Error **errp)
         return false;
     }
 
+    /* Preserve the host vendor for legacy AMD migration ABI detection. */
+    vbasedev->migration_legacy_amd =
+        pci_get_word(pdev->config + PCI_VENDOR_ID) == 0x1002;
+
     /* vfio emulates a lot for us, but some bits need extra love */
     vdev->emulated_config_bits = g_malloc0(vdev->config_size);
 
@@ -3899,6 +3903,8 @@ static const Property vfio_pci_properties[] = {
     DEFINE_PROP_ON_OFF_AUTO("x-migration-load-config-after-iter", VFIOPCIDevice,
                             vbasedev.migration_load_config_after_iter,
                             ON_OFF_AUTO_AUTO),
+    DEFINE_PROP_ON_OFF_AUTO("x-migration-shared-buffer", VFIOPCIDevice,
+                            vbasedev.migration_shared_buffer, ON_OFF_AUTO_OFF),
     DEFINE_PROP_SIZE("x-migration-max-queued-buffers-size", VFIOPCIDevice,
                      vbasedev.migration_max_queued_buffers_size, UINT64_MAX),
     DEFINE_PROP_BOOL("migration-events", VFIOPCIDevice,
@@ -4079,6 +4085,10 @@ static void vfio_pci_class_init(ObjectClass *klass, const void *data)
                                           "non-iterables loading phase) when "
                                           "doing live migration of device state "
                                           "via multifd channels");
+    object_class_property_set_description(klass,
+                                          "x-migration-shared-buffer",
+                                          "Use the experimental AMD shared migration buffer "
+                                          "ABI on the main channel");
     object_class_property_set_description(klass, /* 10.1 */
                                           "x-migration-max-queued-buffers-size",
                                           "Maximum size of in-flight VFIO "

@@ -140,6 +140,7 @@ if have_system
     'test-bufferiszero': [],
     'test-smp-parse': [qom, meson.project_source_root() / 'hw/core/machine-smp.c'],
     'test-vmstate': [migration, io],
+    'test-qemu-file': [migration, io],
     'test-yank': ['socket-helpers.c', qom, io, chardev],
     'test-ram-discard-manager': [
       'test-ram-discard-manager.c',
@@ -148,6 +149,13 @@ if have_system
       genh, qemuutil, qom
     ],
   }
+  if host_os == 'linux'
+    tests += {
+      'test-vfio-migration-shmem': [
+        meson.project_source_root() / 'hw/vfio/migration-shmem.c'
+      ],
+    }
+  endif
   if config_host_data.get('CONFIG_INOTIFY1')
     tests += {'test-util-filemonitor': []}
   endif

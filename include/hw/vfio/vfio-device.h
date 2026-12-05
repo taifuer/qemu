@@ -67,6 +67,8 @@ typedef struct VFIODevice {
     bool ram_block_discard_allowed;
     OnOffAuto enable_migration;
     OnOffAuto migration_multifd_transfer;
+    OnOffAuto migration_shared_buffer;
+    bool migration_legacy_amd;
     OnOffAuto migration_load_config_after_iter;
     uint64_t migration_max_queued_buffers_size;
     bool migration_events;

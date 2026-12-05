@@ -285,7 +285,9 @@ int qemu_fflush(QEMUFile *f)
     }
 
     if (f->last_error) {
-        return f->last_error;
+        /* Drop borrowed buffers without discarding unsent guest RAM. */
+        memset(f->may_free, 0, sizeof(f->may_free));
+        goto out;
     }
     if (f->iovcnt > 0) {
         Error *local_error = NULL;
@@ -301,23 +303,18 @@ int qemu_fflush(QEMUFile *f)
         qemu_iovec_release_ram(f);
     }
 
+out:
     f->buf_index = 0;
     f->iovcnt = 0;
     return f->last_error;
 }
 
-/*
- * Attempt to fill the buffer from the underlying file
- * Returns the number of bytes read, or negative value for an error.
- *
- * Note that it can return a partially full buffer even in a not error/not EOF
- * case if the underlying file descriptor gives a short read, and that can
- * happen even on a blocking fd.
- */
-static ssize_t coroutine_mixed_fn qemu_fill_buffer(QEMUFile *f)
+/* Read once through the channel, retaining any received file descriptors. */
+static ssize_t coroutine_mixed_fn qemu_file_read_buffer(QEMUFile *f,
+                                                       uint8_t *buf,
+                                                       size_t size)
 {
-    int len;
-    int pending;
+    ssize_t len;
     Error *local_error = NULL;
     g_autofree int *fds = NULL;
     size_t nfd = 0;
@@ -326,19 +323,12 @@ static ssize_t coroutine_mixed_fn qemu_fill_buffer(QEMUFile *f)
 
     assert(!qemu_file_is_writable(f));
 
-    pending = f->buf_size - f->buf_index;
-    if (pending > 0) {
-        memmove(f->buf, f->buf + f->buf_index, pending);
-    }
-    f->buf_index = 0;
-    f->buf_size = pending;
-
     if (qemu_file_get_error(f)) {
         return 0;
     }
 
     do {
-        struct iovec iov = { f->buf + pending, IO_BUF_SIZE - pending };
+        struct iovec iov = { buf, size };
         len = qio_channel_readv_full(f->ioc, &iov, 1, pfds, pnfd,
                                      QIO_CHANNEL_READ_FLAG_FD_PRESERVE_BLOCKING,
                                      &local_error);
@@ -347,9 +337,7 @@ static ssize_t coroutine_mixed_fn qemu_fill_buffer(QEMUFile *f)
         }
     } while (len == QIO_CHANNEL_ERR_BLOCK);
 
-    if (len > 0) {
-        f->buf_size += len;
-    } else {
+    if (len <= 0) {
         qemu_file_set_error_obj(f, -EIO, local_error);
     }
 
@@ -360,6 +348,64 @@ static ssize_t coroutine_mixed_fn qemu_fill_buffer(QEMUFile *f)
     }
 
     return len;
+}
+
+/*
+ * Attempt to fill the buffer from the underlying file.
+ * Returns the number of bytes read, or a negative value for an error.
+ * A blocking channel can also return a short read.
+ */
+static ssize_t coroutine_mixed_fn qemu_fill_buffer(QEMUFile *f)
+{
+    int pending = f->buf_size - f->buf_index;
+    ssize_t len;
+
+    assert(!qemu_file_is_writable(f));
+
+    if (pending > 0) {
+        memmove(f->buf, f->buf + f->buf_index, pending);
+    }
+    f->buf_index = 0;
+    f->buf_size = pending;
+
+    len = qemu_file_read_buffer(f, f->buf + pending, IO_BUF_SIZE - pending);
+    if (len > 0) {
+        f->buf_size += len;
+    }
+    return len;
+}
+
+int coroutine_mixed_fn
+qemu_file_read_into(QEMUFile *f, uint8_t *buf, size_t size)
+{
+    size_t buffered;
+
+    assert(!qemu_file_is_writable(f));
+
+    if (qemu_file_get_error(f)) {
+        return qemu_file_get_error(f);
+    }
+
+    buffered = MIN(size, (size_t)(f->buf_size - f->buf_index));
+    if (buffered) {
+        memcpy(buf, f->buf + f->buf_index, buffered);
+        f->buf_index += buffered;
+        buf += buffered;
+        size -= buffered;
+    }
+
+    while (size) {
+        ssize_t len = qemu_file_read_buffer(f, buf,
+                                           MIN(size, (size_t)SSIZE_MAX));
+
+        if (len <= 0) {
+            return qemu_file_get_error(f);
+        }
+        buf += len;
+        size -= len;
+    }
+
+    return qemu_file_get_error(f);
 }
 
 int qemu_file_put_fd(QEMUFile *f, int fd)

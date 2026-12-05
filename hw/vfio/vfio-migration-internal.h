@@ -35,6 +35,7 @@
 
 typedef struct VFIODevice VFIODevice;
 typedef struct VFIOMultifd VFIOMultifd;
+typedef struct VFIOMigrationShmem VFIOMigrationShmem;
 
 typedef struct VFIOMigration {
     struct VFIODevice *vbasedev;
@@ -42,6 +43,7 @@ typedef struct VFIOMigration {
     NotifierWithReturn migration_state;
     uint32_t device_state;
     int data_fd;
+    VFIOMigrationShmem *shmem;
     void *data_buffer;
     size_t data_buffer_size;
     uint64_t mig_flags;

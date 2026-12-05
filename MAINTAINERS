@@ -2399,6 +2399,8 @@ F: util/vfio-helpers.c
 F: include/hw/vfio/
 F: docs/devel/vfio-mdpy.rst
 F: docs/devel/migration/vfio.rst
+F: docs/devel/migration/vfio-shmem.rst
+F: tests/unit/test-vfio-migration-shmem.c
 F: qapi/vfio.json
 F: migration/vfio-stub.c
 F: tests/functional/aarch64/test_device_passthrough.py
@@ -3840,6 +3842,7 @@ F: tests/functional/x86_64/test_bad_vmstate.py
 F: tests/data/vmstate-static-checker/
 F: tests/qtest/migration/
 F: tests/qtest/migration-*
+F: tests/unit/test-qemu-file.c
 F: docs/devel/migration/
 F: qapi/migration.json
 F: tests/migration-stress/

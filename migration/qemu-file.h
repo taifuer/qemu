@@ -57,6 +57,17 @@ size_t coroutine_mixed_fn qemu_peek_buffer(QEMUFile *f, uint8_t **buf, size_t si
 size_t coroutine_mixed_fn qemu_get_buffer_in_place(QEMUFile *f, uint8_t **buf, size_t size);
 
 /*
+ * Read exactly size bytes into the caller's buffer. Consume any prefetched
+ * bytes first, then read the remainder directly through the QIOChannel without
+ * staging it in QEMUFile's buffer or reading beyond the requested payload.
+ *
+ * Returns 0 on success or the negative stream error on failure. On failure,
+ * buf may contain a partial payload and must not be treated as complete.
+ */
+int coroutine_mixed_fn
+qemu_file_read_into(QEMUFile *f, uint8_t *buf, size_t size);
+
+/*
  * Note that you can only peek continuous bytes from where the current pointer
  * is; you aren't guaranteed to be able to peak to +n bytes unless you've
  * previously peeked +n-1.

@@ -9,6 +9,7 @@ Migration has plenty of features to support different use cases.
    postcopy
    dirty-limit
    vfio
+   vfio-shmem
    virtio
    mapped-ram
    CPR

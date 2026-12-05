@@ -10,6 +10,7 @@
 #include "qemu/osdep.h"
 #include "qemu/main-loop.h"
 #include "qemu/cutils.h"
+#include "qemu/coroutine.h"
 #include "qemu/units.h"
 #include "qemu/error-report.h"
 #include <linux/vfio.h>
@@ -26,6 +27,7 @@
 #include "migration/register.h"
 #include "migration/blocker.h"
 #include "migration-multifd.h"
+#include "migration-shmem.h"
 #include "qapi/error.h"
 #include "qapi/qapi-events-vfio.h"
 #include "system/ramlist.h"
@@ -48,6 +50,8 @@
 #define VFIO_MIG_STOP_COPY_SIZE (100 * GiB)
 
 static unsigned long bytes_transferred;
+
+static void vfio_migration_cleanup(VFIODevice *vbasedev);
 
 static const char *mig_state_to_str(enum vfio_device_mig_state state)
 {
@@ -130,6 +134,45 @@ static void vfio_migration_set_device_state(VFIODevice *vbasedev,
     vfio_migration_send_event(vbasedev, state, false);
 }
 
+static int vfio_migration_shmem_check_config(VFIODevice *vbasedev, Error **errp)
+{
+    if (vbasedev->migration_shared_buffer == ON_OFF_AUTO_ON &&
+        vfio_multifd_transfer_enabled(vbasedev)) {
+        error_setg(errp, "%s: shared migration requires "
+                   "x-migration-multifd-transfer=off on both hosts",
+                   vbasedev->name);
+        return -EINVAL;
+    }
+    return 0;
+}
+
+static int vfio_migration_shmem_setup(VFIODevice *vbasedev, bool source,
+                                      Error **errp)
+{
+    VFIOMigration *migration = vbasedev->migration;
+    int ret;
+
+    if (vbasedev->type != VFIO_DEVICE_TYPE_PCI ||
+        vbasedev->migration_shared_buffer == ON_OFF_AUTO_OFF ||
+        vfio_multifd_transfer_enabled(vbasedev)) {
+        return 0;
+    }
+    ret = vfio_migration_shmem_open(&migration->shmem, migration->data_fd,
+                                    source, vbasedev->migration_legacy_amd,
+                                    NULL, NULL, errp);
+    if (ret < 0) {
+        error_prepend(errp, "%s: ", vbasedev->name);
+        return ret;
+    }
+    if (!ret && vbasedev->migration_shared_buffer == ON_OFF_AUTO_ON) {
+        error_setg(errp, "%s: AMD shared migration ABI is unavailable",
+                   vbasedev->name);
+        return -EOPNOTSUPP;
+    }
+    trace_vfio_migration_shmem_setup(vbasedev->name, source, ret > 0);
+    return 0;
+}
+
 int vfio_migration_set_state(VFIODevice *vbasedev,
                              enum vfio_device_mig_state new_state,
                              enum vfio_device_mig_state recover_state,
@@ -184,27 +227,13 @@ int vfio_migration_set_state(VFIODevice *vbasedev,
                          "%s Setting device in recover state %s",
                          error_prefix, mig_state_to_str(recover_state));
 
-        mig_state->device_state = recover_state;
-        if (ioctl(vbasedev->fd, VFIO_DEVICE_FEATURE, feature)) {
-            ret = -errno;
-            /*
-             * If setting the device in recover state fails, report
-             * the error here and propagate the first error.
-             */
-            error_report(
-                "%s: Failed setting device in recover state, err: %s. Resetting device",
-                         vbasedev->name, strerror(errno));
-
-            goto reset_device;
-        }
-
-        vfio_migration_set_device_state(vbasedev, recover_state);
-
-        return ret;
+        goto recover_device;
     }
 
     vfio_migration_set_device_state(vbasedev, new_state);
     if (mig_state->data_fd != -1) {
+        bool source = new_state != VFIO_DEVICE_STATE_RESUMING;
+
         if (migration->data_fd != -1) {
             /*
              * This can happen if the device is asynchronously reset and
@@ -217,9 +246,36 @@ int vfio_migration_set_state(VFIODevice *vbasedev,
         }
 
         migration->data_fd = mig_state->data_fd;
+        ret = vfio_migration_shmem_setup(vbasedev, source, errp);
+        if (ret < 0) {
+            trace_vfio_migration_shmem_recover(vbasedev->name, ret,
+                                               mig_state_to_str(recover_state));
+            vfio_migration_cleanup(vbasedev);
+            goto recover_device;
+        }
+    } else if (migration->shmem &&
+               (vfio_device_state_is_precopy(vbasedev) ||
+                new_state == VFIO_DEVICE_STATE_STOP_COPY)) {
+        trace_vfio_migration_shmem_reuse(vbasedev->name,
+                                         mig_state_to_str(new_state));
     }
 
     return 0;
+
+recover_device:
+    if (recover_state == VFIO_DEVICE_STATE_ERROR) {
+        goto reset_device;
+    }
+    mig_state->device_state = recover_state;
+    mig_state->data_fd = -1;
+    if (ioctl(vbasedev->fd, VFIO_DEVICE_FEATURE, feature)) {
+        /* Preserve the original error and use reset for a failed recovery. */
+        error_report("%s: Failed setting device in recover state: %s. "
+                     "Resetting device", vbasedev->name, strerror(errno));
+        goto reset_device;
+    }
+    vfio_migration_set_device_state(vbasedev, recover_state);
+    return ret;
 
 reset_device:
     if (ioctl(vbasedev->fd, VFIO_DEVICE_RESET)) {
@@ -246,13 +302,83 @@ vfio_migration_set_state_or_reset(VFIODevice *vbasedev,
                                     VFIO_DEVICE_STATE_ERROR, errp);
 }
 
+/*
+ * Acquisition is nonblocking. Bound each wait so a stream shutdown cancels a
+ * stalled producer/consumer. Incoming migration runs in a coroutine: yield to
+ * the main loop there instead of blocking it in poll(). No lease is held yet.
+ */
+static int coroutine_mixed_fn
+vfio_migration_shmem_get(QEMUFile *f, VFIOMigration *migration, size_t max_size,
+                         uint8_t **buf, size_t *size)
+{
+    int ret;
+
+    for (;;) {
+        bool in_coroutine = qemu_in_coroutine();
+        bool bql_was_locked;
+
+        ret = qemu_file_get_error(f);
+        if (ret) {
+            return ret;
+        }
+        ret = vfio_migration_shmem_acquire(migration->shmem, max_size,
+                                           buf, size);
+        if (ret != -EAGAIN && ret != -EINTR) {
+            return ret;
+        }
+        bql_was_locked = !in_coroutine && bql_locked();
+        if (bql_was_locked) {
+            bql_unlock();
+        }
+        ret = vfio_migration_shmem_wait(migration->shmem,
+                                        in_coroutine ? 0 : 50);
+        if (bql_was_locked) {
+            bql_lock();
+        }
+        if (ret < 0 && ret != -EINTR) {
+            return ret;
+        }
+        if (in_coroutine && !ret) {
+            qemu_co_sleep_ns(QEMU_CLOCK_REALTIME, 50 * SCALE_MS);
+        }
+    }
+}
+
 static int vfio_load_buffer(QEMUFile *f, VFIODevice *vbasedev,
                             uint64_t data_size)
 {
     VFIOMigration *migration = vbasedev->migration;
     int ret;
 
-    ret = qemu_file_get_to_fd(f, migration->data_fd, data_size);
+    if (!migration->shmem) {
+        ret = qemu_file_get_to_fd(f, migration->data_fd, data_size);
+    } else {
+        uint64_t remaining = data_size;
+
+        ret = 0;
+        while (remaining) {
+            uint8_t *buf;
+            size_t size;
+
+            ret = vfio_migration_shmem_get(f, migration,
+                                           MIN(remaining, (uint64_t)SIZE_MAX),
+                                           &buf, &size);
+            if (ret <= 0) {
+                ret = ret ?: -EIO;
+                break;
+            }
+            ret = qemu_file_read_into(f, buf, size);
+            if (ret < 0) {
+                break;
+            }
+            ret = vfio_migration_shmem_finish(migration->shmem);
+            if (ret < 0) {
+                break;
+            }
+            trace_vfio_migration_shmem_transfer(vbasedev->name, false, size);
+            remaining -= size;
+        }
+    }
     trace_vfio_load_state_device_data(vbasedev->name, data_size, ret);
 
     return ret;
@@ -318,6 +444,7 @@ static void vfio_migration_cleanup(VFIODevice *vbasedev)
 
     close(migration->data_fd);
     migration->data_fd = -1;
+    vfio_migration_shmem_close(&migration->shmem);
 }
 
 static bool vfio_migration_check_overflow(VFIODevice *vbasedev, uint64_t size,
@@ -430,15 +557,35 @@ static int vfio_query_precopy_size(VFIOMigration *migration)
 static ssize_t vfio_save_block(QEMUFile *f, VFIOMigration *migration)
 {
     ssize_t data_size;
+    uint8_t *buf = migration->data_buffer;
+    bool bql_was_locked;
 
-    data_size = read(migration->data_fd, migration->data_buffer,
-                     migration->data_buffer_size);
+    if (migration->shmem) {
+        size_t size;
+        int ret = vfio_migration_shmem_get(f, migration,
+                                            migration->data_buffer_size,
+                                            &buf, &size);
+
+        if (ret == 0 && vfio_device_state_is_precopy(migration->vbasedev)) {
+            return -EINVAL;
+        }
+        if (ret == -ENOMSG &&
+            !vfio_device_state_is_precopy(migration->vbasedev)) {
+            return -EINVAL;
+        }
+        data_size = ret > 0 ? (ssize_t)size : ret;
+    } else {
+        data_size = read(migration->data_fd, buf, migration->data_buffer_size);
+        if (data_size < 0) {
+            data_size = -errno;
+        }
+    }
     if (data_size < 0) {
         /*
          * Pre-copy emptied all the device state for now. For more information,
          * please refer to the Linux kernel VFIO uAPI.
          */
-        if (errno == ENOMSG) {
+        if (data_size == -ENOMSG) {
             if (!migration->event_precopy_empty_hit) {
                 trace_vfio_save_block_precopy_empty_hit(migration->vbasedev->name);
                 migration->event_precopy_empty_hit = true;
@@ -446,7 +593,7 @@ static ssize_t vfio_save_block(QEMUFile *f, VFIOMigration *migration)
             return 0;
         }
 
-        return -errno;
+        return data_size;
     }
     if (data_size == 0) {
         return 0;
@@ -455,9 +602,34 @@ static ssize_t vfio_save_block(QEMUFile *f, VFIOMigration *migration)
     /* Non-empty read: re-arm the trace event */
     migration->event_precopy_empty_hit = false;
 
+    /* Header and async enqueue can flush too. Keep all network I/O off BQL. */
+    bql_was_locked = migration->shmem && bql_locked();
+    if (bql_was_locked) {
+        bql_unlock();
+    }
     qemu_put_be64(f, VFIO_MIG_FLAG_DEV_DATA_STATE);
     qemu_put_be64(f, data_size);
-    qemu_put_buffer(f, migration->data_buffer, data_size);
+    if (migration->shmem) {
+        int ret;
+
+        qemu_put_buffer_async(f, buf, data_size, false);
+        ret = qemu_fflush(f);
+        if (bql_was_locked) {
+            bql_lock();
+        }
+        ret = ret ?: qemu_file_get_error(f);
+        if (ret < 0) {
+            return ret;
+        }
+        ret = vfio_migration_shmem_finish(migration->shmem);
+        if (ret < 0) {
+            return ret;
+        }
+        trace_vfio_migration_shmem_transfer(migration->vbasedev->name,
+                                            true, data_size);
+    } else {
+        qemu_put_buffer(f, buf, data_size);
+    }
     vfio_migration_add_bytes_transferred(data_size);
 
     trace_vfio_save_block(migration->vbasedev->name, data_size);
@@ -575,6 +747,10 @@ static int vfio_save_setup(QEMUFile *f, void *opaque, Error **errp)
 
     if (!vfio_multifd_setup(vbasedev, false, errp)) {
         return -EINVAL;
+    }
+    ret = vfio_migration_shmem_check_config(vbasedev, errp);
+    if (ret) {
+        return ret;
     }
 
     qemu_put_be64(f, VFIO_MIG_FLAG_DEV_SETUP_STATE);
@@ -826,6 +1002,10 @@ static int vfio_load_setup(QEMUFile *f, void *opaque, Error **errp)
 
     if (!vfio_multifd_setup(vbasedev, true, errp)) {
         return -EINVAL;
+    }
+    ret = vfio_migration_shmem_check_config(vbasedev, errp);
+    if (ret) {
+        return ret;
     }
 
     ret = vfio_migration_set_state(vbasedev, VFIO_DEVICE_STATE_RESUMING,
@@ -1291,6 +1471,7 @@ static void vfio_migration_deinit(VFIODevice *vbasedev)
     migration_remove_notifier(&migration->migration_state);
     qemu_del_vm_change_state_handler(migration->vm_state);
     unregister_savevm(VMSTATE_IF(vbasedev->dev), "vfio", vbasedev);
+    vfio_migration_cleanup(vbasedev);
     vfio_migration_free(vbasedev);
     vfio_unblock_multiple_devices_migration();
 }
