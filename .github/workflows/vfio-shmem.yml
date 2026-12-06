@@ -66,5 +66,7 @@ jobs:
             build/vfio-shmem-results/*.csv
             build/vfio-shmem-results/*.log
             build/vfio-shmem-results/smoke-*/*.stderr
+            build/vfio-shmem-results/final-drain-*/*.stderr
+            build/vfio-shmem-results/final-drain-*/*.trace
             build/meson-logs/meson-log.txt
             build/config.log

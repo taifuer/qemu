@@ -264,10 +264,12 @@ references keep mappings alive during these steps.
 The device-worker join releases BQL while waiting so QMP cancellation can run.
 Receive cleanup also releases BQL across termination and receive-thread joins:
 a receiver may be waiting for a device-load lock whose owner needs BQL.
-Generic RAM send and SYNC call sites retain their original BQL/bitmap locking
-rules. Some run while holding the RAM bitmap mutex, and BQL is retained inside
-those generic operations. Cancellation during a blocked final RAM drain remains
-subject to that existing RAM migration behavior.
+Generic RAM send and SYNC retain their bitmap and dispatch locking. A separate
+`final RAM drain fix`_ releases BQL around ordinary streaming pre-copy completion
+so QMP cancellation can interrupt blocked sends. Its lock analysis, upstream
+comparison and fault-injection tests are documented independently.
+
+.. _final RAM drain fix: https://github.com/taifuer/qemu/blob/feature/vfio-migration-shmem/docs/devel/migration/ram-final-drain-cancel.md
 
 Observability
 -------------
@@ -402,8 +404,10 @@ and peer disconnect and retry from the same source process. These produced
 25 passing outcomes and 15 complete payload comparisons in the recorded
 baseline. The cancellation attempt enables ``pause-before-switchover``, checks
 that cancellation starts in ``active`` or ``pre-switchover``, and disables the
-capability before retrying. Final RAM-drain cancellation under the existing
-BQL/bitmap locking rules is outside that specific test's scope.
+capability before retrying. A separate ``--final-drain-only`` mode continues
+beyond that pause, confirms final RAM entry through trace, then cancels with
+the peer still frozen. See `final RAM drain fix`_ for the seven-profile matrix
+and source-resume/retry checks.
 
 These VMs contain no VFIO device. They exercise actual RAM migration and the
 common multifd transport, SYNC and recovery paths. Compression profiles test

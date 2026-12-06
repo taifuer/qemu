@@ -2,7 +2,7 @@
 
 本文按**传输对象和数据路径**组织本 fork 的改动：VFIO 主通道、VFIO 设备状态 multifd、通用 RAM multifd。共享接口、缓冲区优化、顺序与生命周期、统计与验证分别说明。
 
-代码范围：QEMU `v11.1.4`（`d82d18399754`）至 `cbeff777bbfd`；AMD GIM `9.4.0.K` 至 `07fa7816b7c6`。后续文档整理沿用这组生产代码。本文讨论 pre-copy 迁移模式，分别说明运行中的预拷贝迭代和最终停机阶段；VFIO `STOP_COPY` 属于最终停机阶段。
+性能改动基线：QEMU `v11.1.4`（`d82d18399754`）至 `cbeff777bbfd`；AMD GIM `9.4.0.K` 至 `07fa7816b7c6`。后续 [最终 RAM 传输取消修复](ram-final-drain-cancel.md) 独立记录正确性分析与验证。本文讨论 pre-copy 迁移模式，分别说明运行中的预拷贝迭代和最终停机阶段；VFIO `STOP_COPY` 属于最终停机阶段。
 
 ## 1. 传输对象与执行阶段
 
@@ -163,7 +163,7 @@ flowchart TB
 | 跨 channel 的一致 SYNC 边界 | 避免直接接收按 idx 等待时形成跨 SYNC 的循环等待 |
 | CONFIG 边界、idx 窗口、预算检查 | 检测非法包并限制队列；及时唤醒已失去接收资格的等待者 |
 | shutdown、唤醒、回调排空与 join 顺序 | 让取消和网络失败结束借用，随后销毁上下文 |
-| 共享等待与发送期间释放 BQL | 让相关共享路径阻塞时仍可处理 QMP；最终 RAM completion 的既有锁行为单独跟踪 |
+| 共享等待与发送期间释放 BQL | 让相关共享路径阻塞时仍可处理 QMP；普通流式 pre-copy 的最终 RAM drain 由独立修复在外层释放 BQL |
 | trace 与报告 | 记录共享完成字节、兼容回放复制、借用峰值和各类等待，为实机对照定位瓶颈 |
 
 `copied_bytes` 记录 unmarked 发送端向共享 ring 回放的 memcpy；QEMUFile 预读 payload、Socket/TLS 内部复制有各自路径。`shared_bytes` 表示排除兼容回放后，成功 RELEASE／COMMIT 的 payload 字节；`compat_bytes` 单独记录成功提交的兼容回放字节，两者互斥。统计定义和取消时序见 [共享实现](vfio-shmem.rst)。
@@ -176,6 +176,7 @@ flowchart TB
 | [vfio-shmem.rst](vfio-shmem.rst) | 共享 ABI 接入、配置、所有权、多通道顺序、兼容及验收 |
 | [vfio-shmem-cleanup.rst](vfio-shmem-cleanup.rst) | VFIO 接收缓冲、元数据、ID 分配与控制流程精简 |
 | [multifd-iov.rst](multifd-iov.rst) | 通用 RAM 描述符优化及独立测试 |
+| [ram-final-drain-cancel.md](ram-final-drain-cancel.md) | 最终 RAM drain 的取消、锁序及源 VM 恢复验证 |
 | [AMD dirty-run 设计](https://github.com/taifuer/MxGPU-Virtualization/blob/07fa7816b7c67d889e7a94cc448f3710435aaec4/gim/docs/development/migration-precopy-runs.md) | 驱动连续脏页区间与 DMA 请求边界，legacy/shared 均适用 |
 
 上述生产版本已通过 QEMU 122 个 C 用例、7 个报告测试、25 项 TCG 迁移／故障恢复结果，以及托管 CI 的 7 个既有 migration qtest。AMD 两个种子的生产 helper、并发模拟、sanitizer 和 ABI 检查通过。GPU 性能由实机对照记录。

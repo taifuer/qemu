@@ -29,6 +29,14 @@ SMOKE_PROFILES = [
     ("tls-zstd", ["--channels", "4", "--tls",
                   "--compression", "zstd"]),
 ]
+SMOKE_RESULTS = {"normal": "completed",
+                 "paused-peer-cancel": "cancelled",
+                 "retry-after-cancel": "completed",
+                 "peer-disconnect": "failed-as-expected",
+                 "retry-after-disconnect": "completed"}
+FINAL_DRAIN_RESULTS = {"final-ram-drain-entered": "blocked",
+                       "final-ram-drain-cancel": "cancelled",
+                       "retry-after-final-drain-cancel": "completed"}
 QTEST_CASES = [
     "tcp/uri/plain/none",
     "tcp/channels/plain/none",
@@ -41,7 +49,7 @@ QTEST_CASES = [
 
 
 def run_step(name, command, root, output, report, timeout, env=None,
-             require_tests=False, require_smoke=False):
+             require_tests=False, smoke_results=None):
     log = output / (name + ".log")
     record = {"name": name, "command": [str(arg) for arg in command],
               "log": log.name, "status": "running"}
@@ -78,16 +86,12 @@ def run_step(name, command, root, output, report, timeout, env=None,
             if not passed or any(status != "ok" for status, _ in results):
                 raise RuntimeError(name + " did not pass any active tests; "
                                    "see " + str(log))
-        if require_smoke:
+        if smoke_results is not None:
             cases = [json.loads(line) for line in contents.splitlines()
                      if line.startswith('{"case":')]
-            expected = {"normal": "completed",
-                        "paused-peer-cancel": "cancelled",
-                        "retry-after-cancel": "completed",
-                        "peer-disconnect": "failed-as-expected",
-                        "retry-after-disconnect": "completed"}
             outcomes = {case["case"]: case["result"] for case in cases}
-            if len(cases) != len(expected) or outcomes != expected:
+            if (len(cases) != len(smoke_results) or
+                    outcomes != smoke_results):
                 raise RuntimeError(name + " did not report all smoke outcomes; "
                                    "see " + str(log))
             record["cases"] = cases
@@ -153,7 +157,19 @@ def main():
                      [sys.executable, "tests/migration-shmem-smoke.py",
                       "--qemu", str(build / "qemu-system-x86_64"),
                       "--work-dir", str(output / ("smoke-" + name))] + options,
-                     root, output, report, 180, require_smoke=True)
+                     root, output, report, 180, smoke_results=SMOKE_RESULTS)
+        final_profiles = [("main", ["--channels", "0"]),
+                          ("auto-converge", ["--channels", "4",
+                                             "--auto-converge"])]
+        for name, options in final_profiles + SMOKE_PROFILES:
+            name = "final-drain-" + name
+            run_step(name,
+                     [sys.executable, "tests/migration-shmem-smoke.py",
+                      "--qemu", str(build / "qemu-system-x86_64"),
+                      "--work-dir", str(output / name),
+                      "--final-drain-only"] + options,
+                     root, output, report, 90,
+                     smoke_results=FINAL_DRAIN_RESULTS)
         if args.qtest:
             env = dict(os.environ,
                        QTEST_QEMU_BINARY=str(build / "qemu-system-x86_64"),

@@ -7,6 +7,10 @@ This fork's `migration optimization overview
 <https://github.com/taifuer/qemu/blob/feature/vfio-migration-shmem/docs/devel/migration/optimization-overview.md>`_
 compares the original and current VFIO and RAM paths with Mermaid diagrams.
 
+The `final RAM drain cancellation analysis
+<https://github.com/taifuer/qemu/blob/feature/vfio-migration-shmem/docs/devel/migration/ram-final-drain-cancel.md>`_
+documents lock dependencies, the fix and controlled recovery tests.
+
 .. toctree::
    :maxdepth: 2
 

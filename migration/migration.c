@@ -2873,6 +2873,14 @@ static bool migration_completion_precopy(MigrationState *s, Error **errp)
         }
     }
 
+    /*
+     * Stop the dirty-sync timer before RAM drain releases BQL. An already
+     * expired timer could otherwise take BQL and wait for bitmap_mutex.
+     */
+    if (migrate_auto_converge()) {
+        cpu_throttle_dirty_sync_timer(false);
+    }
+
     if (!migration_switchover_start(s, errp)) {
         goto out_unlock;
     }

@@ -1,0 +1,524 @@
+{
+  "baseline_commit": "7461456c8acfd87582947965abe580c5a4ca7d05",
+  "upstream_release_commit": "d82d183997549b1c62836a19621dad1cb48fbaf5",
+  "upstream_master_compared": "1774f2209b91274da1b83294a08ae1ab08995cd6",
+  "upstream_function_comparison": {
+    "ram_save_complete": true,
+    "migration_cancel": true,
+    "qmp_migrate_cancel": true,
+    "multifd_send_sync_main": true
+  },
+  "fork_baseline_ram_c_matches_release": true,
+  "production_sha256": {
+    "migration/ram.c": "a124d1fed48a379d0c29d305b3e124408a36ffdfcede4502d8558d95d5b773b7",
+    "migration/migration.c": "b8943faceffa4ee134da809c0cba7af96a5de499d076ab6f47326f6ea8170384"
+  },
+  "build": {
+    "qemu": "11.1.4",
+    "host": "Debian 13 x86_64",
+    "accelerator": "tcg",
+    "compiler": "GCC 14.2.0",
+    "werror": true,
+    "trace": "log",
+    "gnutls": "3.8.9",
+    "zstd": "1.5.7"
+  },
+  "baseline": {
+    "main": [
+      {
+        "case": "final-ram-drain-entered",
+        "result": "blocked",
+        "channels": 0,
+        "compression": "none",
+        "tls": false,
+        "remaining_before_continue": 65224704,
+        "final_dirty_pages": 15924,
+        "source_counter_at_drain": 45171436,
+        "peer_stopped": true,
+        "trace": "build/final-drain-baseline-main/final-source.trace",
+        "sync_wait_after_final_entry": false
+      },
+      {
+        "case": "final-ram-drain-cancel",
+        "result": "timeout",
+        "channels": 0,
+        "compression": "none",
+        "tls": false,
+        "phase": "qmp-response",
+        "qmp_response_ms": null,
+        "cancel_ms": 10010.1,
+        "remaining_before_continue": 65224704,
+        "final_dirty_pages": 15924,
+        "source_counter_at_drain": 45171436,
+        "peer_stopped": true,
+        "trace": "build/final-drain-baseline-main/final-source.trace",
+        "sync_wait_after_final_entry": false
+      }
+    ],
+    "multifd_4": [
+      {
+        "case": "final-ram-drain-entered",
+        "result": "blocked",
+        "channels": 4,
+        "compression": "none",
+        "tls": false,
+        "auto_converge": false,
+        "remaining_before_continue": 64823296,
+        "final_dirty_pages": 15826,
+        "source_counter_at_drain": 40072349,
+        "peer_stopped": true,
+        "trace": "build/final-drain-baseline-multifd-trace/final-source.trace",
+        "sync_wait_after_final_entry": false
+      },
+      {
+        "case": "final-ram-drain-cancel",
+        "result": "timeout",
+        "channels": 4,
+        "compression": "none",
+        "tls": false,
+        "auto_converge": false,
+        "phase": "qmp-response",
+        "qmp_response_ms": null,
+        "timeout_trace": "build/final-drain-baseline-multifd-trace/final-source.timeout.trace",
+        "cancel_ms": 10028.7,
+        "remaining_before_continue": 64823296,
+        "final_dirty_pages": 15826,
+        "source_counter_at_drain": 40072349,
+        "peer_stopped": true,
+        "trace": "build/final-drain-baseline-multifd-trace/final-source.trace",
+        "sync_wait_after_final_entry": false
+      }
+    ],
+    "multifd_4_before_cleanup_trace": [
+      "migrate_set_state new state setup",
+      "multifd_send_sync_main_wait channel 0",
+      "multifd_send_sync_main_wait channel 1",
+      "multifd_send_sync_main_wait channel 2",
+      "multifd_send_sync_main_wait channel 3",
+      "migrate_set_state new state active",
+      "migration_completion_vm_stop ret 0",
+      "migrate_set_state new state pre-switchover",
+      "migrate_set_state new state device",
+      "ram_save_complete dirty=15826, done=0"
+    ]
+  },
+  "fixed_final_drain": [
+    {
+      "profile": "final-drain-main",
+      "seconds": 1.152,
+      "records": [
+        {
+          "case": "final-ram-drain-entered",
+          "result": "blocked",
+          "channels": 0,
+          "compression": "none",
+          "tls": false,
+          "auto_converge": false,
+          "remaining_before_continue": 65224704,
+          "final_dirty_pages": 15924,
+          "source_counter_at_drain": 33928399,
+          "peer_stopped": true,
+          "trace": "build/ram-final-drain-results/final-drain-main/final-source.trace",
+          "sync_wait_after_final_entry": false
+        },
+        {
+          "case": "final-ram-drain-cancel",
+          "result": "cancelled",
+          "channels": 0,
+          "compression": "none",
+          "tls": false,
+          "auto_converge": false,
+          "qmp_response_ms": 0.4,
+          "cancel_ms": 24.1,
+          "source_counter": [
+            38793317,
+            38799604
+          ],
+          "remaining_before_continue": 65224704,
+          "final_dirty_pages": 15924,
+          "source_counter_at_drain": 33928399,
+          "peer_stopped": true,
+          "trace": "build/ram-final-drain-results/final-drain-main/final-source.trace",
+          "sync_wait_after_final_entry": false
+        },
+        {
+          "case": "retry-after-final-drain-cancel",
+          "result": "completed",
+          "channels": 0,
+          "compression": "none",
+          "tls": false,
+          "auto_converge": false,
+          "sha256": "a63feac62d3f208bd3bbd5b767a1c5c00e190117b386d41f229305e9bfe3c129",
+          "payload_bytes": 50331648,
+          "counter": [
+            78484954,
+            78487586
+          ],
+          "total_time_ms": 264,
+          "downtime_ms": 164
+        }
+      ]
+    },
+    {
+      "profile": "final-drain-auto-converge",
+      "seconds": 1.085,
+      "records": [
+        {
+          "case": "final-ram-drain-entered",
+          "result": "blocked",
+          "channels": 4,
+          "compression": "none",
+          "tls": false,
+          "auto_converge": true,
+          "remaining_before_continue": 64823296,
+          "final_dirty_pages": 15826,
+          "source_counter_at_drain": 40268845,
+          "peer_stopped": true,
+          "trace": "build/ram-final-drain-results/final-drain-auto-converge/final-source.trace",
+          "sync_wait_after_final_entry": false
+        },
+        {
+          "case": "final-ram-drain-cancel",
+          "result": "cancelled",
+          "channels": 4,
+          "compression": "none",
+          "tls": false,
+          "auto_converge": true,
+          "qmp_response_ms": 2.1,
+          "cancel_ms": 4.8,
+          "source_counter": [
+            40276454,
+            40279760
+          ],
+          "remaining_before_continue": 64823296,
+          "final_dirty_pages": 15826,
+          "source_counter_at_drain": 40268845,
+          "peer_stopped": true,
+          "trace": "build/ram-final-drain-results/final-drain-auto-converge/final-source.trace",
+          "sync_wait_after_final_entry": false
+        },
+        {
+          "case": "retry-after-final-drain-cancel",
+          "result": "completed",
+          "channels": 4,
+          "compression": "none",
+          "tls": false,
+          "auto_converge": true,
+          "sha256": "a63feac62d3f208bd3bbd5b767a1c5c00e190117b386d41f229305e9bfe3c129",
+          "payload_bytes": 50331648,
+          "counter": [
+            76722000,
+            76728593
+          ],
+          "total_time_ms": 130,
+          "downtime_ms": 28
+        }
+      ]
+    },
+    {
+      "profile": "final-drain-single",
+      "seconds": 1.135,
+      "records": [
+        {
+          "case": "final-ram-drain-entered",
+          "result": "blocked",
+          "channels": 1,
+          "compression": "none",
+          "tls": false,
+          "auto_converge": false,
+          "remaining_before_continue": 66396160,
+          "final_dirty_pages": 16210,
+          "source_counter_at_drain": 30497123,
+          "peer_stopped": true,
+          "trace": "build/ram-final-drain-results/final-drain-single/final-source.trace",
+          "sync_wait_after_final_entry": false
+        },
+        {
+          "case": "final-ram-drain-cancel",
+          "result": "cancelled",
+          "channels": 1,
+          "compression": "none",
+          "tls": false,
+          "auto_converge": false,
+          "qmp_response_ms": 0.6,
+          "cancel_ms": 1.5,
+          "source_counter": [
+            30521878,
+            30524900
+          ],
+          "remaining_before_continue": 66396160,
+          "final_dirty_pages": 16210,
+          "source_counter_at_drain": 30497123,
+          "peer_stopped": true,
+          "trace": "build/ram-final-drain-results/final-drain-single/final-source.trace",
+          "sync_wait_after_final_entry": false
+        },
+        {
+          "case": "retry-after-final-drain-cancel",
+          "result": "completed",
+          "channels": 1,
+          "compression": "none",
+          "tls": false,
+          "auto_converge": false,
+          "sha256": "a63feac62d3f208bd3bbd5b767a1c5c00e190117b386d41f229305e9bfe3c129",
+          "payload_bytes": 50331648,
+          "counter": [
+            64369198,
+            69379605
+          ],
+          "total_time_ms": 223,
+          "downtime_ms": 90
+        }
+      ]
+    },
+    {
+      "profile": "final-drain-multifd",
+      "seconds": 0.923,
+      "records": [
+        {
+          "case": "final-ram-drain-entered",
+          "result": "blocked",
+          "channels": 4,
+          "compression": "none",
+          "tls": false,
+          "auto_converge": false,
+          "remaining_before_continue": 64823296,
+          "final_dirty_pages": 15826,
+          "source_counter_at_drain": 32088870,
+          "peer_stopped": true,
+          "trace": "build/ram-final-drain-results/final-drain-multifd/final-source.trace",
+          "sync_wait_after_final_entry": false
+        },
+        {
+          "case": "final-ram-drain-cancel",
+          "result": "cancelled",
+          "channels": 4,
+          "compression": "none",
+          "tls": false,
+          "auto_converge": false,
+          "qmp_response_ms": 0.5,
+          "cancel_ms": 1.1,
+          "source_counter": [
+            32120147,
+            32122387
+          ],
+          "remaining_before_continue": 64823296,
+          "final_dirty_pages": 15826,
+          "source_counter_at_drain": 32088870,
+          "peer_stopped": true,
+          "trace": "build/ram-final-drain-results/final-drain-multifd/final-source.trace",
+          "sync_wait_after_final_entry": false
+        },
+        {
+          "case": "retry-after-final-drain-cancel",
+          "result": "completed",
+          "channels": 4,
+          "compression": "none",
+          "tls": false,
+          "auto_converge": false,
+          "sha256": "a63feac62d3f208bd3bbd5b767a1c5c00e190117b386d41f229305e9bfe3c129",
+          "payload_bytes": 50331648,
+          "counter": [
+            58905280,
+            64209832
+          ],
+          "total_time_ms": 120,
+          "downtime_ms": 19
+        }
+      ]
+    },
+    {
+      "profile": "final-drain-tls",
+      "seconds": 1.027,
+      "records": [
+        {
+          "case": "final-ram-drain-entered",
+          "result": "blocked",
+          "channels": 4,
+          "compression": "none",
+          "tls": true,
+          "auto_converge": false,
+          "remaining_before_continue": 64823296,
+          "final_dirty_pages": 15826,
+          "source_counter_at_drain": 32863692,
+          "peer_stopped": true,
+          "trace": "build/ram-final-drain-results/final-drain-tls/final-source.trace",
+          "sync_wait_after_final_entry": false
+        },
+        {
+          "case": "final-ram-drain-cancel",
+          "result": "cancelled",
+          "channels": 4,
+          "compression": "none",
+          "tls": true,
+          "auto_converge": false,
+          "qmp_response_ms": 0.7,
+          "cancel_ms": 1.7,
+          "source_counter": [
+            32930959,
+            32933816
+          ],
+          "remaining_before_continue": 64823296,
+          "final_dirty_pages": 15826,
+          "source_counter_at_drain": 32863692,
+          "peer_stopped": true,
+          "trace": "build/ram-final-drain-results/final-drain-tls/final-source.trace",
+          "sync_wait_after_final_entry": false
+        },
+        {
+          "case": "retry-after-final-drain-cancel",
+          "result": "completed",
+          "channels": 4,
+          "compression": "none",
+          "tls": true,
+          "auto_converge": false,
+          "sha256": "a63feac62d3f208bd3bbd5b767a1c5c00e190117b386d41f229305e9bfe3c129",
+          "payload_bytes": 50331648,
+          "counter": [
+            62498830,
+            62504275
+          ],
+          "total_time_ms": 130,
+          "downtime_ms": 29
+        }
+      ]
+    },
+    {
+      "profile": "final-drain-zlib",
+      "seconds": 1.121,
+      "records": [
+        {
+          "case": "final-ram-drain-entered",
+          "result": "blocked",
+          "channels": 4,
+          "compression": "zlib",
+          "tls": false,
+          "auto_converge": false,
+          "remaining_before_continue": 65871872,
+          "final_dirty_pages": 16082,
+          "source_counter_at_drain": 38249736,
+          "peer_stopped": true,
+          "trace": "build/ram-final-drain-results/final-drain-zlib/final-source.trace",
+          "sync_wait_after_final_entry": false
+        },
+        {
+          "case": "final-ram-drain-cancel",
+          "result": "cancelled",
+          "channels": 4,
+          "compression": "zlib",
+          "tls": false,
+          "auto_converge": false,
+          "qmp_response_ms": 0.7,
+          "cancel_ms": 1.7,
+          "source_counter": [
+            38380332,
+            38382957
+          ],
+          "remaining_before_continue": 65871872,
+          "final_dirty_pages": 16082,
+          "source_counter_at_drain": 38249736,
+          "peer_stopped": true,
+          "trace": "build/ram-final-drain-results/final-drain-zlib/final-source.trace",
+          "sync_wait_after_final_entry": false
+        },
+        {
+          "case": "retry-after-final-drain-cancel",
+          "result": "completed",
+          "channels": 4,
+          "compression": "zlib",
+          "tls": false,
+          "auto_converge": false,
+          "sha256": "a63feac62d3f208bd3bbd5b767a1c5c00e190117b386d41f229305e9bfe3c129",
+          "payload_bytes": 50331648,
+          "counter": [
+            70004526,
+            70010552
+          ],
+          "total_time_ms": 275,
+          "downtime_ms": 167
+        }
+      ]
+    },
+    {
+      "profile": "final-drain-tls-zstd",
+      "seconds": 0.976,
+      "records": [
+        {
+          "case": "final-ram-drain-entered",
+          "result": "blocked",
+          "channels": 4,
+          "compression": "zstd",
+          "tls": true,
+          "auto_converge": false,
+          "remaining_before_continue": 64823296,
+          "final_dirty_pages": 15826,
+          "source_counter_at_drain": 30507791,
+          "peer_stopped": true,
+          "trace": "build/ram-final-drain-results/final-drain-tls-zstd/final-source.trace",
+          "sync_wait_after_final_entry": false
+        },
+        {
+          "case": "final-ram-drain-cancel",
+          "result": "cancelled",
+          "channels": 4,
+          "compression": "zstd",
+          "tls": true,
+          "auto_converge": false,
+          "qmp_response_ms": 0.5,
+          "cancel_ms": 1.7,
+          "source_counter": [
+            30524518,
+            30527322
+          ],
+          "remaining_before_continue": 64823296,
+          "final_dirty_pages": 15826,
+          "source_counter_at_drain": 30507791,
+          "peer_stopped": true,
+          "trace": "build/ram-final-drain-results/final-drain-tls-zstd/final-source.trace",
+          "sync_wait_after_final_entry": false
+        },
+        {
+          "case": "retry-after-final-drain-cancel",
+          "result": "completed",
+          "channels": 4,
+          "compression": "zstd",
+          "tls": true,
+          "auto_converge": false,
+          "sha256": "a63feac62d3f208bd3bbd5b767a1c5c00e190117b386d41f229305e9bfe3c129",
+          "payload_bytes": 50331648,
+          "counter": [
+            64753938,
+            69615779
+          ],
+          "total_time_ms": 125,
+          "downtime_ms": 24
+        }
+      ]
+    }
+  ],
+  "other_checks": {
+    "c_tests_passed": 122,
+    "report_parser_tests_passed": 7,
+    "existing_tcg_outcomes_passed": 25,
+    "local_qtest": {
+      "status": "environment-blocked",
+      "reason": "AF_UNIX socket creation returns EPERM",
+      "ci_cases": 7
+    }
+  },
+  "coverage": {
+    "dynamic": [
+      "main channel blocked write",
+      "multifd final RAM dispatch backpressure",
+      "cancelled state",
+      "source guest counter resumes with peer frozen",
+      "same source process retry and complete 48 MiB comparison"
+    ],
+    "source_analysis_only": [
+      "final per-round and per-section sync wait",
+      "isolated final flush",
+      "overdue dirty-sync timer callback",
+      "block-device activation and VFIO recovery"
+    ]
+  }
+}

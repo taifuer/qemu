@@ -3353,16 +3353,16 @@ out:
 }
 
 /**
- * ram_save_complete: function called to send the remaining amount of ram
+ * ram_save_complete_data: send the remaining amount of ram
  *
  * Returns zero to indicate success or negative on error
  *
- * Called with the BQL
+ * Called by ram_save_complete(), with or without the BQL
  *
  * @f: QEMUFile where to send the data
  * @opaque: RAMState pointer
  */
-static int ram_save_complete(QEMUFile *f, void *opaque)
+static int ram_save_complete_data(QEMUFile *f, void *opaque)
 {
     RAMState **temp = opaque;
     RAMState *rs = *temp;
@@ -3433,6 +3433,30 @@ static int ram_save_complete(QEMUFile *f, void *opaque)
     trace_ram_save_complete(rs->migration_dirty_pages, 1);
 
     return qemu_fflush(f);
+}
+
+static int ram_save_complete(QEMUFile *f, void *opaque)
+{
+    bool unlock_bql = migration_thread_is_self() &&
+                      migrate_mode() == MIG_MODE_NORMAL &&
+                      !migration_in_postcopy() && !migrate_colo() &&
+                      !migrate_mapped_ram() && !migrate_rdma();
+    int ret;
+
+    /*
+     * The VM is stopped and the final dirty sync is complete. Let QMP
+     * cancel blocked network I/O. Keep bitmap and multifd locking inside
+     * the drain, and release both before retaking BQL to preserve lock
+     * order. Other save contexts retain their existing BQL rules.
+     */
+    if (unlock_bql) {
+        bql_unlock();
+    }
+    ret = ram_save_complete_data(f, opaque);
+    if (unlock_bql) {
+        bql_lock();
+    }
+    return ret;
 }
 
 static void ram_state_pending_sync(bool exact, bool final)
