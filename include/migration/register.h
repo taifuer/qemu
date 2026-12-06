@@ -255,7 +255,8 @@ typedef struct SaveVMHandlers {
     /**
      * @load_state_buffer (invoked outside the BQL)
      *
-     * Load device state buffer provided to qemu_loadvm_load_state_buffer().
+     * Load a complete device state payload when load_state_buffer_channel is
+     * not provided. The migration core receives the buffer before this call.
      *
      * @opaque: data pointer passed to register_savevm_live()
      * @buf: the data buffer to load

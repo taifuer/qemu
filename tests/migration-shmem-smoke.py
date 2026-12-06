@@ -241,6 +241,9 @@ def run(binary, directory, channels=2, compression="none", tls=False):
     with vm("retry-source", payload) as source:
         source.qmp("cont")
         source.verify_running()
+        # Keep this cancellation exercise before the BQL-held final RAM drain.
+        source.qmp("migrate-set-capabilities", {"capabilities": [
+            {"capability": "pause-before-switchover", "state": True}]})
         with vm("cancel-target", incoming=True) as destination:
             source.qmp("migrate-set-parameters", {"max-bandwidth": 64 << 10})
             uri = listen(destination)
@@ -250,13 +253,17 @@ def run(binary, directory, channels=2, compression="none", tls=False):
             destination.paused = True
             source.qmp("migrate-set-parameters", {"max-bandwidth": 256 << 20})
             time.sleep(0.2)
+            cancel_state = source.qmp("query-migrate")["status"]
+            assert cancel_state in {"active", "pre-switchover"}
             start = time.monotonic()
             source.qmp("migrate_cancel", timeout=10)
             wait_status(source, {"cancelled"}, timeout=10)
             counters = source.verify_running()
             report(source, "paused-peer-cancel", "cancelled",
                    cancel_ms=round((time.monotonic() - start) * 1000, 1),
-                   source_counter=counters)
+                   cancel_state=cancel_state, source_counter=counters)
+        source.qmp("migrate-set-capabilities", {"capabilities": [
+            {"capability": "pause-before-switchover", "state": False}]})
         with vm("retry-target", incoming=True) as destination:
             complete(source, destination, payload, "retry-after-cancel")
 

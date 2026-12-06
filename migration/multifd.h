@@ -76,6 +76,7 @@ MultiFDRecvData *multifd_get_recv_data(void);
 
 /* This value needs to be a multiple of qemu_target_page_size() */
 #define MULTIFD_PACKET_SIZE (512 * 1024)
+#define MULTIFD_DEVICE_STATE_IDSTR_LEN 256
 
 typedef struct {
     uint32_t magic;
@@ -109,7 +110,7 @@ typedef struct {
 typedef struct {
     MultiFDPacketHdr_t hdr;
 
-    char idstr[256];
+    char idstr[MULTIFD_DEVICE_STATE_IDSTR_LEN];
     uint32_t instance_id;
 
     /* size of the next packet that contains the actual data */
@@ -138,7 +139,7 @@ struct MultiFDRecvData {
 };
 
 typedef struct {
-    char *idstr;
+    char idstr[MULTIFD_DEVICE_STATE_IDSTR_LEN];
     uint32_t instance_id;
     struct iovec iov[2];
     unsigned niov;

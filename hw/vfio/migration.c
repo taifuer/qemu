@@ -558,7 +558,7 @@ static int vfio_query_precopy_size(VFIOMigration *migration)
 static ssize_t vfio_save_block(QEMUFile *f, VFIOMigration *migration)
 {
     ssize_t data_size;
-    uint8_t *buf = migration->data_buffer;
+    uint8_t *buf;
     bool bql_was_locked;
 
     if (migration->shmem) {
@@ -576,6 +576,13 @@ static ssize_t vfio_save_block(QEMUFile *f, VFIOMigration *migration)
         }
         data_size = ret > 0 ? (ssize_t)size : ret;
     } else {
+        if (!migration->data_buffer) {
+            migration->data_buffer = g_try_malloc(migration->data_buffer_size);
+            if (!migration->data_buffer) {
+                return -ENOMEM;
+            }
+        }
+        buf = migration->data_buffer;
         data_size = read(migration->data_fd, buf, migration->data_buffer_size);
         if (data_size < 0) {
             data_size = -errno;
@@ -754,12 +761,6 @@ static int vfio_save_setup(QEMUFile *f, void *opaque, Error **errp)
     vfio_query_stop_copy_size(vbasedev);
     migration->data_buffer_size = MIN(VFIO_MIG_DEFAULT_DATA_BUFFER_SIZE,
                                       migration->stopcopy_size);
-    migration->data_buffer = g_try_malloc0(migration->data_buffer_size);
-    if (!migration->data_buffer) {
-        error_setg(errp, "%s: Failed to allocate migration data buffer",
-                   vbasedev->name);
-        return -ENOMEM;
-    }
 
     migration->event_save_iterate_started = false;
     migration->event_precopy_empty_hit = false;
@@ -1131,7 +1132,6 @@ static const SaveVMHandlers savevm_vfio_handlers = {
     /*
      * Multifd support
      */
-    .load_state_buffer = vfio_multifd_load_state_buffer,
     .load_state_buffer_channel = vfio_multifd_load_state_buffer_channel,
     .load_state_buffer_abort = vfio_multifd_load_state_buffer_abort,
     .switchover_start = vfio_switchover_start,

@@ -349,6 +349,41 @@ static void test_legacy_copy(void)
     cleanup();
 }
 
+static void test_device_id(void)
+{
+    const size_t lengths[] = { 0, 3, 255, 300 };
+
+    for (size_t n = 0; n < G_N_ELEMENTS(lengths); n++) {
+        char idstr[301], expected[MULTIFD_DEVICE_STATE_IDSTR_LEN] = { 0 };
+        uint8_t payload[16] = { 0 };
+        struct iovec input = { payload, sizeof(payload) }, output[3];
+        MultiFDPacketDeviceState_t header;
+        MultiFDSendParams p = { .iov = output, .packet_device_state = &header };
+        Completion completion = { 0 };
+
+        for (size_t i = 0; i < lengths[n]; i++) {
+            idstr[i] = 'a' + i % 26;
+        }
+        idstr[lengths[n]] = 0;
+        memcpy(expected, idstr, MIN(lengths[n], sizeof(expected) - 1));
+        setup();
+        g_assert_true(multifd_queue_device_state_iov(idstr, 9, &input, 1,
+                                                     completed, &completion));
+        /* A queued job owns the bounded ID even if its caller changes it. */
+        memset(idstr, 'z', lengths[n]);
+        memset(&header, 0xa5, sizeof(header));
+        p.data = g_ptr_array_index(dispatch.jobs, 0);
+        multifd_device_state_send_prepare(&p);
+        g_assert_cmpmem(header.idstr, sizeof(header.idstr),
+                        expected, sizeof(expected));
+        g_assert_cmpuint(be32_to_cpu(header.instance_id), ==, 9);
+        g_assert_cmpuint(p.iov[0].iov_len, ==, sizeof(header));
+        multifd_device_state_send_complete(&p.data->u.device_state, 0);
+        cleanup();
+        g_assert_cmpuint(completion.calls, ==, 1);
+    }
+}
+
 static void *submit_thread(void *opaque)
 {
     Completion *completion = opaque;
@@ -399,6 +434,7 @@ int main(int argc, char **argv)
     g_test_add_func("/multifd-device-state/early-completion",
                     test_early_completion);
     g_test_add_func("/multifd-device-state/legacy-copy", test_legacy_copy);
+    g_test_add_func("/multifd-device-state/device-id", test_device_id);
     g_test_add_func("/multifd-device-state/abort-waiters", test_abort_waiters);
     return g_test_run();
 }

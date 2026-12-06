@@ -68,13 +68,17 @@ void vfio_multifd_recv_ready(VFIOMultifdRecv *r)
     qemu_cond_broadcast(&r->cond);
 }
 
-bool vfio_multifd_recv_wait_ready(VFIOMultifdRecv *r, uint32_t idx,
-                                Error **errp)
+bool vfio_multifd_recv_prepare(VFIOMultifdRecv *r, uint32_t idx,
+                              bool *direct, Error **errp)
 {
     QEMU_LOCK_GUARD(&r->lock);
 
-    while (!r->ready && !r->aborted && idx < r->final_idx) {
-        vfio_multifd_recv_wait(r, VFIO_MIG_SHMEM_WAIT_RECV_READY);
+    *direct = false;
+    while (!r->aborted && idx < r->final_idx &&
+           (!r->ready || (r->shmem &&
+                         idx >= (uint64_t)r->completed_idx + r->window))) {
+        vfio_multifd_recv_wait(r, !r->ready ? VFIO_MIG_SHMEM_WAIT_RECV_READY :
+                                            VFIO_MIG_SHMEM_WAIT_RECV_WINDOW);
     }
     if (r->aborted) {
         error_setg(errp, "VFIO multifd reception cancelled");
@@ -84,6 +88,7 @@ bool vfio_multifd_recv_wait_ready(VFIOMultifdRecv *r, uint32_t idx,
         error_setg(errp, "VFIO data index exceeds the config boundary");
         return false;
     }
+    *direct = r->shmem != NULL;
     return true;
 }
 
@@ -94,27 +99,6 @@ void vfio_multifd_recv_set_final(VFIOMultifdRecv *r, uint32_t idx)
     assert(r->final_idx == UINT32_MAX);
     r->final_idx = idx;
     qemu_cond_broadcast(&r->cond);
-}
-
-bool vfio_multifd_recv_wait_window(VFIOMultifdRecv *r, uint32_t idx,
-                                 Error **errp)
-{
-    QEMU_LOCK_GUARD(&r->lock);
-
-    assert(r->window);
-    while (!r->aborted && idx < r->final_idx &&
-           idx >= (uint64_t)r->completed_idx + r->window) {
-        vfio_multifd_recv_wait(r, VFIO_MIG_SHMEM_WAIT_RECV_WINDOW);
-    }
-    if (r->aborted) {
-        error_setg(errp, "VFIO multifd reception cancelled");
-        return false;
-    }
-    if (idx >= r->final_idx) {
-        error_setg(errp, "VFIO data index exceeds the config boundary");
-        return false;
-    }
-    return true;
 }
 
 void vfio_multifd_recv_complete(VFIOMultifdRecv *r, uint32_t next_idx)

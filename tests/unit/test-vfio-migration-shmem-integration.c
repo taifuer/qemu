@@ -627,9 +627,13 @@ static void *receive_thread(void *opaque)
             }
             received_packet(t, idx, packet);
         } else {
-            if (!vfio_multifd_recv_wait_ready(t->recv, idx, &err) ||
-                !vfio_multifd_recv_wait_window(t->recv, idx, &err) ||
-                !vfio_multifd_recv_read(t->recv, idx, QIO_CHANNEL(c->rx),
+            bool direct;
+
+            if (!vfio_multifd_recv_prepare(t->recv, idx, &direct, &err)) {
+                break;
+            }
+            g_assert_true(direct);
+            if (!vfio_multifd_recv_read(t->recv, idx, QIO_CHANNEL(c->rx),
                                         len, &err)) {
                 break;
             }

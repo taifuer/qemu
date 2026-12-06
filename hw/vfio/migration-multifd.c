@@ -257,28 +257,6 @@ static bool vfio_state_packet_decode(VFIODevice *vbasedev,
     return true;
 }
 
-bool vfio_multifd_load_state_buffer(void *opaque, char *data, size_t data_size,
-                                    Error **errp)
-{
-    VFIODevice *vbasedev = opaque;
-    VFIOMultifd *multifd = vbasedev->migration->multifd;
-    VFIODeviceStatePacket *packet = (VFIODeviceStatePacket *)data;
-    VFIOStateBuffer *lb;
-
-    if (!vfio_state_packet_decode(vbasedev, packet, data_size, errp)) {
-        return false;
-    }
-    QEMU_LOCK_GUARD(&multifd->load_bufs_mutex);
-    lb = vfio_load_state_buffer_begin(vbasedev, packet,
-                                      data_size - sizeof(*packet), errp);
-    if (!lb) {
-        return false;
-    }
-    lb->data = g_memdup2(packet->data, lb->len);
-    vfio_load_state_buffer_complete(multifd, lb);
-    return true;
-}
-
 bool vfio_multifd_load_state_buffer_channel(void *opaque, QIOChannel *ioc,
                                             size_t len, Error **errp)
 {
@@ -313,15 +291,9 @@ bool vfio_multifd_load_state_buffer_channel(void *opaque, QIOChannel *ioc,
         multifd->ordered = ordered;
     }
 
-    if (direct) {
-        /* Setup attaches the shared backend before the switchover marker. */
-        if (!vfio_multifd_recv_wait_ready(multifd->recv, packet.idx, errp)) {
-            return false;
-        }
-        direct = vfio_multifd_recv_has_shared(multifd->recv);
-    }
-    if (direct && !vfio_multifd_recv_wait_window(multifd->recv, packet.idx,
-                                               errp)) {
+    /* Setup attaches the shared backend before the switchover marker. */
+    if (direct && !vfio_multifd_recv_prepare(multifd->recv, packet.idx,
+                                            &direct, errp)) {
         return false;
     }
     qemu_mutex_lock(&multifd->load_bufs_mutex);

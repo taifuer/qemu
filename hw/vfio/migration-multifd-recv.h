@@ -14,13 +14,16 @@ void vfio_multifd_recv_set_shared(VFIOMultifdRecv *r,
                                  VFIOMigrationShmem *shmem);
 bool vfio_multifd_recv_has_shared(VFIOMultifdRecv *r);
 void vfio_multifd_recv_ready(VFIOMultifdRecv *r);
-bool vfio_multifd_recv_wait_ready(VFIOMultifdRecv *r, uint32_t idx,
-                                Error **errp);
+/*
+ * Prepare an ordered data packet before allocating its metadata. Wait for
+ * setup and, if shared, window space. A successful unshared result sets
+ * *direct=false so the caller receives a complete buffered packet instead.
+ * The subsequent read rechecks cancellation, final index and stream order.
+ */
+bool vfio_multifd_recv_prepare(VFIOMultifdRecv *r, uint32_t idx,
+                              bool *direct, Error **errp);
 /* CONFIG supplies the exclusive upper bound for all data packet indices. */
 void vfio_multifd_recv_set_final(VFIOMultifdRecv *r, uint32_t idx);
-/* Bound packet metadata before allocating the outer per-index queue entry. */
-bool vfio_multifd_recv_wait_window(VFIOMultifdRecv *r, uint32_t idx,
-                                 Error **errp);
 /* Retire the contiguous packet prefix after its outer metadata was removed. */
 void vfio_multifd_recv_complete(VFIOMultifdRecv *r, uint32_t next_idx);
 /* Wake admission waiters; the caller also shuts down the network channels. */

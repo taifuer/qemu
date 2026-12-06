@@ -10,6 +10,7 @@ Migration has plenty of features to support different use cases.
    dirty-limit
    vfio
    vfio-shmem
+   vfio-shmem-cleanup
    virtio
    mapped-ram
    CPR

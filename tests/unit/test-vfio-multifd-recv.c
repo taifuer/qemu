@@ -337,12 +337,11 @@ typedef struct ReceiveJob {
 static void *receive_thread(void *opaque)
 {
     ReceiveJob *job = opaque;
+    bool direct;
 
     qemu_sem_post(&job->started);
-    job->result = vfio_multifd_recv_wait_ready(job->ring->recv, job->idx,
-                                               &job->err) &&
-                  vfio_multifd_recv_wait_window(job->ring->recv, job->idx,
-                                                &job->err) &&
+    job->result = vfio_multifd_recv_prepare(job->ring->recv, job->idx,
+                                           &direct, &job->err) && direct &&
                   vfio_multifd_recv_read(job->ring->recv, job->idx,
                                         QIO_CHANNEL(job->input), job->len,
                                         &job->err);
@@ -822,6 +821,47 @@ static void test_config_boundary(gconstpointer opaque)
     }
 }
 
+static void test_prepare_unshared(void)
+{
+    VFIOMultifdRecv *recv = vfio_multifd_recv_new();
+    bool direct = true;
+
+    vfio_multifd_recv_ready(recv);
+    /* No shared backend means no ring window; the caller buffers the packet. */
+    g_assert_true(vfio_multifd_recv_prepare(recv, 100, &direct, &error_abort));
+    g_assert_false(direct);
+    vfio_multifd_recv_free(recv);
+}
+
+static void test_prepare_recheck(gconstpointer opaque)
+{
+    bool cancel = GPOINTER_TO_INT(opaque);
+    TestRing r;
+    RingInput *in;
+    Error *err = NULL;
+    bool direct;
+
+    ring_init(&r, 0);
+    vfio_multifd_recv_ready(r.recv);
+    in = input_new(&r, 64, 97);
+    g_assert_true(vfio_multifd_recv_prepare(r.recv, 0, &direct, &error_abort));
+    g_assert_true(direct);
+    /* The outer adapter allocates metadata between prepare and read. */
+    if (cancel) {
+        vfio_multifd_recv_abort(r.recv);
+    } else {
+        vfio_multifd_recv_set_final(r.recv, 0);
+    }
+    g_assert_false(vfio_multifd_recv_read(r.recv, 0, QIO_CHANNEL(in), 64,
+                                          &err));
+    g_assert_nonnull(err);
+    g_assert_cmpuint(r.reserves, ==, 0);
+    g_assert_cmpuint(QIO_CHANNEL_BUFFER(in)->offset, ==, 0);
+    error_free(err);
+    input_free(in);
+    ring_destroy(&r);
+}
+
 /*
  * A separate finite model checks only packet/SYNC progress. Actual bounded
  * reserve/read/commit behavior is exercised above. Each channel is FIFO; a
@@ -983,6 +1023,12 @@ int main(int argc, char **argv)
                           GINT_TO_POINTER(1), test_config_boundary);
     g_test_add_data_func("/vfio-multifd/recv/config-wakes-invalid-data",
                           GINT_TO_POINTER(0), test_config_boundary);
+    g_test_add_func("/vfio-multifd/recv/prepare-unshared",
+                     test_prepare_unshared);
+    g_test_add_data_func("/vfio-multifd/recv/prepare-cancel",
+                          GINT_TO_POINTER(1), test_prepare_recheck);
+    g_test_add_data_func("/vfio-multifd/recv/prepare-config",
+                          GINT_TO_POINTER(0), test_prepare_recheck);
     g_test_add_func("/vfio-multifd/progress/old-sync-counterexample",
                      test_sync_counterexample);
     g_test_add_func("/vfio-multifd/progress/consistent-sync-cut",

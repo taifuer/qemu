@@ -2400,6 +2400,7 @@ F: include/hw/vfio/
 F: docs/devel/vfio-mdpy.rst
 F: docs/devel/migration/vfio.rst
 F: docs/devel/migration/vfio-shmem.rst
+F: docs/devel/migration/vfio-shmem-cleanup.rst
 F: tests/unit/test-vfio-migration-shmem.c
 F: tests/unit/test-vfio-migration-shmem-integration.c
 F: tests/unit/vfio-shmem-test-driver.h

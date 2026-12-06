@@ -11,6 +11,7 @@
 
 #include "qemu/osdep.h"
 #include "qapi/error.h"
+#include "qemu/cutils.h"
 #include "qemu/lockable.h"
 #include "qemu/main-loop.h"
 #include "qemu/queue.h"
@@ -67,7 +68,6 @@ void multifd_send_data_clear_device_state(MultiFDDeviceState_t *device_state)
 {
     /* An accepted job left at teardown has not completed transmission. */
     multifd_device_state_send_complete(device_state, -ECANCELED);
-    g_clear_pointer(&device_state->idstr, g_free);
     memset(device_state, 0, sizeof(*device_state));
 }
 
@@ -90,8 +90,7 @@ static void multifd_device_state_fill_packet(MultiFDSendParams *p)
     MultiFDPacketDeviceState_t *packet = p->packet_device_state;
 
     packet->hdr.flags = cpu_to_be32(p->flags);
-    strncpy(packet->idstr, device_state->idstr, sizeof(packet->idstr) - 1);
-    packet->idstr[sizeof(packet->idstr) - 1] = 0;
+    memcpy(packet->idstr, device_state->idstr, sizeof(packet->idstr));
     packet->instance_id = cpu_to_be32(device_state->instance_id);
     packet->next_packet_size = cpu_to_be32(p->next_packet_size);
 }
@@ -179,7 +178,7 @@ static bool multifd_queue_device_state_iov_full(const char *idstr,
     multifd_set_payload_type(multifd_send_device_state->send_data,
                              MULTIFD_PAYLOAD_DEVICE_STATE);
     device_state = &multifd_send_device_state->send_data->u.device_state;
-    device_state->idstr = g_strdup(idstr);
+    pstrcpy(device_state->idstr, sizeof(device_state->idstr), idstr);
     device_state->instance_id = instance_id;
     memcpy(device_state->iov, iov, niov * sizeof(*iov));
     if (copy) {
