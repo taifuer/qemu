@@ -141,6 +141,9 @@ if have_system
     'test-smp-parse': [qom, meson.project_source_root() / 'hw/core/machine-smp.c'],
     'test-vmstate': [migration, io],
     'test-qemu-file': [migration, io],
+    'test-multifd-device-state': [
+      io, meson.project_source_root() / 'migration/multifd-device-state.c'
+    ],
     'test-yank': ['socket-helpers.c', qom, io, chardev],
     'test-ram-discard-manager': [
       'test-ram-discard-manager.c',
@@ -152,6 +155,11 @@ if have_system
   if host_os == 'linux'
     tests += {
       'test-vfio-migration-shmem': [
+        meson.project_source_root() / 'hw/vfio/migration-shmem.c'
+      ],
+      'test-vfio-multifd-recv': [
+        io,
+        meson.project_source_root() / 'hw/vfio/migration-multifd-recv.c',
         meson.project_source_root() / 'hw/vfio/migration-shmem.c'
       ],
     }

@@ -6,6 +6,7 @@
 #include "qapi/error.h"
 
 typedef struct VFIOMigrationShmem VFIOMigrationShmem;
+typedef struct VFIOMigrationShmemLease VFIOMigrationShmemLease;
 
 /* Injectable host operations; control/wait return negative errno on failure. */
 typedef struct VFIOMigrationShmemOps {
@@ -14,11 +15,13 @@ typedef struct VFIOMigrationShmemOps {
     void (*unmap)(void *opaque, void *addr, size_t size);
     void (*close)(void *opaque, int fd);
     int (*wait)(void *opaque, int fd, bool source, int timeout_ms);
+    int (*duplicate)(void *opaque, int fd);
 } VFIOMigrationShmemOps;
 
 /*
  * Return 1 if shared mode was activated, 0 if the ABI is unsupported, or a
- * negative errno. data_fd remains caller-owned. No stream bytes are consumed.
+ * negative errno. data_fd remains caller-owned; the backend owns a duplicate.
+ * No stream bytes are consumed.
  * NULL ops selects the real host operations. Only an unsupported QUERY permits
  * fallback; legacy_amd also accepts EINVAL from QUERY for older AMD GIM. The
  * caller derives that flag from the host PCI vendor ID, before guest overrides.
@@ -28,6 +31,30 @@ int vfio_migration_shmem_open(VFIOMigrationShmem **out, int data_fd,
                              bool source, bool legacy_amd,
                              const VFIOMigrationShmemOps *ops,
                              void *opaque, Error **errp);
+
+/* As above, requiring the multi-lease capability and activating multi mode. */
+int vfio_migration_shmem_open_multi(VFIOMigrationShmem **out, int data_fd,
+                                   bool source, bool legacy_amd,
+                                   const VFIOMigrationShmemOps *ops,
+                                   void *opaque, Error **errp);
+bool vfio_migration_shmem_is_multi(VFIOMigrationShmem *s);
+unsigned vfio_migration_shmem_max_leases(VFIOMigrationShmem *s);
+
+/*
+ * Acquire in byte-stream order; complete independent leases in any order.
+ * Each lease keeps the mapping and duplicated data fd alive. Completion always
+ * consumes *lease, even on error. success=false aborts without RELEASE/COMMIT.
+ * Independent lease operations are thread-safe.
+ */
+int vfio_migration_shmem_acquire_lease(VFIOMigrationShmem *s, size_t max_size,
+                                     VFIOMigrationShmemLease **lease,
+                                     uint8_t **buf, size_t *size);
+int vfio_migration_shmem_finish_lease(VFIOMigrationShmemLease **lease,
+                                    bool success);
+void vfio_migration_shmem_abort(VFIOMigrationShmem *s);
+/* Acquire a reference while the caller's existing reference is still valid. */
+VFIOMigrationShmem *vfio_migration_shmem_ref(VFIOMigrationShmem *s);
+void vfio_migration_shmem_unref(VFIOMigrationShmem *s);
 
 /*
  * Acquire at most max_size bytes. Return 1 for a lease, 0 for source EOF, or a
@@ -40,8 +67,10 @@ int vfio_migration_shmem_finish(VFIOMigrationShmem *s);
 int vfio_migration_shmem_wait(VFIOMigrationShmem *s, int timeout_ms);
 
 /*
- * The caller must stop all users before closing. An unfinished lease is never
- * committed or released here; the caller closes data_fd to abort its session.
+ * Abort and drop the owner reference. Outstanding independent leases retain
+ * the mapping until their callbacks finish; they cannot issue late ioctls.
+ * Stop other callers before closing. The serialized single-lease API above
+ * discards its unfinished lease here without committing or releasing it.
  */
 void vfio_migration_shmem_close(VFIOMigrationShmem **s);
 

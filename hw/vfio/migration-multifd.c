@@ -12,6 +12,7 @@
 #include "qemu/osdep.h"
 #include "hw/vfio/vfio-device.h"
 #include "migration/misc.h"
+#include "migration/options.h"
 #include "qapi/error.h"
 #include "qemu/error-report.h"
 #include "qemu/lockable.h"
@@ -21,11 +22,14 @@
 #include "io/channel-buffer.h"
 #include "migration/qemu-file.h"
 #include "migration-multifd.h"
+#include "migration-multifd-recv.h"
+#include "migration-shmem.h"
 #include "vfio-migration-internal.h"
 #include "trace.h"
 #include "vfio-helpers.h"
 
 #define VFIO_DEVICE_STATE_CONFIG_STATE (1)
+#define VFIO_DEVICE_STATE_ORDERED_ADMISSION (1U << 1)
 
 #define VFIO_DEVICE_STATE_PACKET_VER_CURRENT (0)
 
@@ -57,16 +61,16 @@ bool vfio_load_config_after_iter(VFIODevice *vbasedev)
     return target_base_arm();
 }
 
-/* type safety */
-typedef struct VFIOStateBuffers {
-    GArray *array;
-} VFIOStateBuffers;
-
 typedef struct VFIOStateBuffer {
     bool is_present;
+    bool direct;
     char *data;
     size_t len;
 } VFIOStateBuffer;
+
+/* Charge each entry as well as its payload against the configured budget. */
+#define VFIO_STATE_BUFFER_METADATA_SIZE \
+    (sizeof(VFIOStateBuffer) + 3 * sizeof(void *))
 
 typedef struct VFIOMultifd {
     bool load_bufs_thread_running;
@@ -75,119 +79,138 @@ typedef struct VFIOMultifd {
     bool load_bufs_iter_done;
     QemuCond load_bufs_iter_done_cond;
 
-    VFIOStateBuffers load_bufs;
+    /* Only outstanding packets are retained, rather than all past indices. */
+    GHashTable *load_bufs;
+    VFIOMultifdRecv *recv;
+    bool ordering_known;
+    bool ordered;
+    bool received_packet;
+    uint32_t highest_received_idx;
     QemuCond load_bufs_buffer_ready_cond;
     QemuCond load_bufs_thread_finished_cond;
     QemuMutex load_bufs_mutex; /* Lock order: this lock -> BQL */
     uint32_t load_buf_idx;
     uint32_t load_buf_idx_last;
-    size_t load_buf_queued_pending_buffers_size;
+    uint64_t load_buf_queued_pending_buffers_size;
 } VFIOMultifd;
 
 static void vfio_state_buffer_clear(gpointer data)
 {
     VFIOStateBuffer *lb = data;
 
-    if (!lb->is_present) {
-        return;
-    }
-
-    g_clear_pointer(&lb->data, g_free);
-    lb->is_present = false;
+    g_free(lb->data);
+    g_free(lb);
 }
 
-static void vfio_state_buffers_init(VFIOStateBuffers *bufs)
+static VFIOStateBuffer *vfio_state_buffers_at(VFIOMultifd *multifd,
+                                             uint32_t idx)
 {
-    bufs->array = g_array_new(FALSE, TRUE, sizeof(VFIOStateBuffer));
-    g_array_set_clear_func(bufs->array, vfio_state_buffer_clear);
-}
-
-static void vfio_state_buffers_destroy(VFIOStateBuffers *bufs)
-{
-    g_clear_pointer(&bufs->array, g_array_unref);
-}
-
-static void vfio_state_buffers_assert_init(VFIOStateBuffers *bufs)
-{
-    assert(bufs->array);
-}
-
-static unsigned int vfio_state_buffers_size_get(VFIOStateBuffers *bufs)
-{
-    return bufs->array->len;
-}
-
-static void vfio_state_buffers_size_set(VFIOStateBuffers *bufs,
-                                        unsigned int size)
-{
-    g_array_set_size(bufs->array, size);
-}
-
-static VFIOStateBuffer *vfio_state_buffers_at(VFIOStateBuffers *bufs,
-                                              unsigned int idx)
-{
-    return &g_array_index(bufs->array, VFIOStateBuffer, idx);
+    return g_hash_table_lookup(multifd->load_bufs, GUINT_TO_POINTER(idx));
 }
 
 /* called with load_bufs_mutex locked */
-static bool vfio_load_state_buffer_insert(VFIODevice *vbasedev,
-                                          VFIODeviceStatePacket *packet,
-                                          size_t packet_total_size,
-                                          Error **errp)
+static VFIOStateBuffer *vfio_load_state_buffer_begin(
+    VFIODevice *vbasedev, VFIODeviceStatePacket *packet, size_t data_size,
+    Error **errp)
 {
-    VFIOMigration *migration = vbasedev->migration;
-    VFIOMultifd *multifd = migration->multifd;
+    VFIOMultifd *multifd = vbasedev->migration->multifd;
+    bool ordered = packet->flags & VFIO_DEVICE_STATE_ORDERED_ADMISSION;
+    bool config = packet->flags & VFIO_DEVICE_STATE_CONFIG_STATE;
     VFIOStateBuffer *lb;
-    size_t data_size = packet_total_size - sizeof(*packet);
 
-    vfio_state_buffers_assert_init(&multifd->load_bufs);
-    if (packet->idx >= vfio_state_buffers_size_get(&multifd->load_bufs)) {
-        vfio_state_buffers_size_set(&multifd->load_bufs, packet->idx + 1);
+    if (multifd->load_bufs_thread_want_exit) {
+        error_setg(errp, "%s: state buffer reception cancelled",
+                   vbasedev->name);
+        return NULL;
     }
-
-    lb = vfio_state_buffers_at(&multifd->load_bufs, packet->idx);
-    if (lb->is_present) {
-        error_setg(errp, "%s: state buffer %" PRIu32 " already filled",
+    if (packet->idx < multifd->load_buf_idx ||
+        vfio_state_buffers_at(multifd, packet->idx)) {
+        error_setg(errp, "%s: duplicate state buffer %" PRIu32,
                    vbasedev->name, packet->idx);
-        return false;
+        return NULL;
     }
-
-    assert(packet->idx >= multifd->load_buf_idx);
-
-    multifd->load_buf_queued_pending_buffers_size += data_size;
-    if (multifd->load_buf_queued_pending_buffers_size >
-        vbasedev->migration_max_queued_buffers_size) {
+    if (multifd->ordering_known && multifd->ordered != ordered) {
+        error_setg(errp, "%s: mixed multifd admission modes", vbasedev->name);
+        return NULL;
+    }
+    if ((config && (multifd->load_buf_idx_last != UINT32_MAX ||
+                    (multifd->received_packet &&
+                     packet->idx <= multifd->highest_received_idx))) ||
+        (!config && packet->idx >= multifd->load_buf_idx_last)) {
+        error_setg(errp, "%s: invalid final state buffer index %" PRIu32,
+                   vbasedev->name, packet->idx);
+        return NULL;
+    }
+    if (VFIO_STATE_BUFFER_METADATA_SIZE >
+        vbasedev->migration_max_queued_buffers_size -
+        multifd->load_buf_queued_pending_buffers_size ||
+        data_size > vbasedev->migration_max_queued_buffers_size -
+                    multifd->load_buf_queued_pending_buffers_size -
+                    VFIO_STATE_BUFFER_METADATA_SIZE) {
         error_setg(errp,
                    "%s: queuing state buffer %" PRIu32
                    " would exceed the size max of %" PRIu64,
                    vbasedev->name, packet->idx,
                    vbasedev->migration_max_queued_buffers_size);
-        return false;
+        return NULL;
     }
-
-    lb->data = g_memdup2(&packet->data, data_size);
+    multifd->ordering_known = true;
+    multifd->ordered = ordered;
+    multifd->highest_received_idx = MAX(multifd->highest_received_idx,
+                                       packet->idx);
+    multifd->received_packet = true;
+    if (config) {
+        multifd->load_buf_idx_last = packet->idx;
+        vfio_multifd_recv_set_final(multifd->recv, packet->idx);
+    }
+    multifd->load_buf_queued_pending_buffers_size +=
+        (uint64_t)data_size + VFIO_STATE_BUFFER_METADATA_SIZE;
+    lb = g_new0(VFIOStateBuffer, 1);
     lb->len = data_size;
-    lb->is_present = true;
-
-    return true;
+    g_hash_table_insert(multifd->load_bufs, GUINT_TO_POINTER(packet->idx), lb);
+    return lb;
 }
 
-bool vfio_multifd_load_state_buffer(void *opaque, char *data, size_t data_size,
-                                    Error **errp)
+/* Called with load_bufs_mutex locked, after the complete payload arrived. */
+static void vfio_load_state_buffer_complete(VFIOMultifd *multifd,
+                                            VFIOStateBuffer *lb)
 {
-    VFIODevice *vbasedev = opaque;
-    VFIOMigration *migration = vbasedev->migration;
-    VFIOMultifd *multifd = migration->multifd;
-    VFIODeviceStatePacket *packet = (VFIODeviceStatePacket *)data;
+    uint32_t old_idx = multifd->load_buf_idx;
 
-    if (!vfio_multifd_transfer_enabled(vbasedev)) {
+    lb->is_present = true;
+    /*
+     * Direct packets are already committed. Retire their completed prefix here
+     * without waiting for the loader thread. The admission window separately
+     * bounds metadata if a receiver is preempted after COMMIT but before this
+     * notification, when the driver could already have reclaimed the ring.
+     */
+    while (multifd->load_buf_idx < multifd->load_buf_idx_last) {
+        lb = vfio_state_buffers_at(multifd, multifd->load_buf_idx);
+        if (!lb || !lb->is_present || !lb->direct) {
+            break;
+        }
+        multifd->load_buf_queued_pending_buffers_size -=
+            (uint64_t)lb->len + VFIO_STATE_BUFFER_METADATA_SIZE;
+        g_hash_table_remove(multifd->load_bufs,
+                            GUINT_TO_POINTER(multifd->load_buf_idx++));
+    }
+    if (multifd->load_buf_idx != old_idx) {
+        vfio_multifd_recv_complete(multifd->recv, multifd->load_buf_idx);
+    }
+    qemu_cond_signal(&multifd->load_bufs_buffer_ready_cond);
+}
+
+static bool vfio_state_packet_decode(VFIODevice *vbasedev,
+                                     VFIODeviceStatePacket *packet,
+                                     size_t data_size, Error **errp)
+{
+    if (!vfio_multifd_transfer_enabled(vbasedev) ||
+        !vbasedev->migration->multifd) {
         error_setg(errp,
                    "%s: got device state packet but not doing multifd transfer",
                    vbasedev->name);
         return false;
     }
-
-    assert(multifd);
 
     if (data_size < sizeof(*packet)) {
         error_setg(errp, "%s: packet too short at %zu (min is %zu)",
@@ -210,6 +233,19 @@ bool vfio_multifd_load_state_buffer(void *opaque, char *data, size_t data_size,
         return false;
     }
 
+    if (packet->flags & ~(VFIO_DEVICE_STATE_CONFIG_STATE |
+                          VFIO_DEVICE_STATE_ORDERED_ADMISSION)) {
+        error_setg(errp, "%s: packet has unknown flags 0x%x",
+                   vbasedev->name, packet->flags);
+        return false;
+    }
+    if (data_size == sizeof(*packet) &&
+        !(packet->flags & VFIO_DEVICE_STATE_CONFIG_STATE)) {
+        error_setg(errp, "%s: empty multifd device data packet",
+                   vbasedev->name);
+        return false;
+    }
+
     trace_vfio_load_state_device_buffer_incoming(vbasedev->name, packet->idx);
 
     /*
@@ -218,20 +254,103 @@ bool vfio_multifd_load_state_buffer(void *opaque, char *data, size_t data_size,
      */
     assert(!bql_locked());
 
-    WITH_QEMU_LOCK_GUARD(&multifd->load_bufs_mutex) {
-        /* config state packet should be the last one in the stream */
-        if (packet->flags & VFIO_DEVICE_STATE_CONFIG_STATE) {
-            multifd->load_buf_idx_last = packet->idx;
-        }
+    return true;
+}
 
-        if (!vfio_load_state_buffer_insert(vbasedev, packet, data_size,
-                                           errp)) {
+bool vfio_multifd_load_state_buffer(void *opaque, char *data, size_t data_size,
+                                    Error **errp)
+{
+    VFIODevice *vbasedev = opaque;
+    VFIOMultifd *multifd = vbasedev->migration->multifd;
+    VFIODeviceStatePacket *packet = (VFIODeviceStatePacket *)data;
+    VFIOStateBuffer *lb;
+
+    if (!vfio_state_packet_decode(vbasedev, packet, data_size, errp)) {
+        return false;
+    }
+    QEMU_LOCK_GUARD(&multifd->load_bufs_mutex);
+    lb = vfio_load_state_buffer_begin(vbasedev, packet,
+                                      data_size - sizeof(*packet), errp);
+    if (!lb) {
+        return false;
+    }
+    lb->data = g_memdup2(packet->data, lb->len);
+    vfio_load_state_buffer_complete(multifd, lb);
+    return true;
+}
+
+bool vfio_multifd_load_state_buffer_channel(void *opaque, QIOChannel *ioc,
+                                            size_t len, Error **errp)
+{
+    VFIODevice *vbasedev = opaque;
+    VFIOMultifd *multifd = vbasedev->migration->multifd;
+    VFIODeviceStatePacket packet;
+    VFIOStateBuffer *lb;
+    bool direct;
+
+    if (len < sizeof(packet)) {
+        error_setg(errp, "%s: short multifd device packet", vbasedev->name);
+        return false;
+    }
+    if (qio_channel_read_all(ioc, (char *)&packet, sizeof(packet), errp) ||
+        !vfio_state_packet_decode(vbasedev, &packet, len, errp)) {
+        return false;
+    }
+    len -= sizeof(packet);
+    direct = (packet.flags & VFIO_DEVICE_STATE_ORDERED_ADMISSION) &&
+             !(packet.flags & VFIO_DEVICE_STATE_CONFIG_STATE);
+
+    /* Check and bind the mode before an ordered packet can start waiting. */
+    WITH_QEMU_LOCK_GUARD(&multifd->load_bufs_mutex) {
+        bool ordered = packet.flags & VFIO_DEVICE_STATE_ORDERED_ADMISSION;
+
+        if (multifd->ordering_known && multifd->ordered != ordered) {
+            error_setg(errp, "%s: mixed multifd admission modes",
+                       vbasedev->name);
             return false;
         }
-
-        qemu_cond_signal(&multifd->load_bufs_buffer_ready_cond);
+        multifd->ordering_known = true;
+        multifd->ordered = ordered;
     }
 
+    if (direct) {
+        /* Setup attaches the shared backend before the switchover marker. */
+        if (!vfio_multifd_recv_wait_ready(multifd->recv, packet.idx, errp)) {
+            return false;
+        }
+        direct = vfio_multifd_recv_has_shared(multifd->recv);
+    }
+    if (direct && !vfio_multifd_recv_wait_window(multifd->recv, packet.idx,
+                                               errp)) {
+        return false;
+    }
+    qemu_mutex_lock(&multifd->load_bufs_mutex);
+    lb = vfio_load_state_buffer_begin(vbasedev, &packet, len, errp);
+    qemu_mutex_unlock(&multifd->load_bufs_mutex);
+    if (!lb) {
+        return false;
+    }
+    if (direct) {
+        if (!vfio_multifd_recv_read(multifd->recv, packet.idx, ioc,
+                                    len, errp)) {
+            return false;
+        }
+    } else {
+        /*
+         * An unmarked sender may dispatch across an inconsistent SYNC cut.
+         * Buffer its complete payload before any index wait. Config packets
+         * must also leave their channel free before the main-channel ready
+         * gate.
+         */
+        lb->data = g_malloc(len);
+        if (qio_channel_read_all(ioc, lb->data, len, errp)) {
+            return false;
+        }
+    }
+    qemu_mutex_lock(&multifd->load_bufs_mutex);
+    lb->direct = direct;
+    vfio_load_state_buffer_complete(multifd, lb);
+    qemu_mutex_unlock(&multifd->load_bufs_mutex);
     return true;
 }
 
@@ -247,7 +366,7 @@ static bool vfio_load_bufs_thread_load_config(VFIODevice *vbasedev,
     int ret;
 
     assert(multifd->load_buf_idx == multifd->load_buf_idx_last);
-    lb = vfio_state_buffers_at(&multifd->load_bufs, multifd->load_buf_idx);
+    lb = vfio_state_buffers_at(multifd, multifd->load_buf_idx);
     assert(lb->is_present);
 
     bioc = qio_channel_buffer_new(lb->len);
@@ -288,18 +407,9 @@ static bool vfio_load_bufs_thread_load_config(VFIODevice *vbasedev,
 
 static VFIOStateBuffer *vfio_load_state_buffer_get(VFIOMultifd *multifd)
 {
-    VFIOStateBuffer *lb;
-    unsigned int bufs_len;
+    VFIOStateBuffer *lb = vfio_state_buffers_at(multifd, multifd->load_buf_idx);
 
-    bufs_len = vfio_state_buffers_size_get(&multifd->load_bufs);
-    if (multifd->load_buf_idx >= bufs_len) {
-        assert(multifd->load_buf_idx == bufs_len);
-        return NULL;
-    }
-
-    lb = vfio_state_buffers_at(&multifd->load_bufs,
-                               multifd->load_buf_idx);
-    if (!lb->is_present) {
+    if (!lb || !lb->is_present) {
         return NULL;
     }
 
@@ -323,10 +433,23 @@ static bool vfio_load_state_buffer_write(VFIODevice *vbasedev,
     trace_vfio_load_state_device_buffer_load_start(vbasedev->name,
                                                    multifd->load_buf_idx);
 
-    /* lb might become re-allocated when we drop the lock */
     buf = g_steal_pointer(&lb->data);
     buf_cur = buf;
     buf_len = lb->len;
+    if (vfio_multifd_recv_has_shared(multifd->recv)) {
+        bool ret;
+
+        /* Legacy source packets were buffered to avoid waiting across SYNC. */
+        qemu_mutex_unlock(&multifd->load_bufs_mutex);
+        ret = vfio_multifd_recv_write(multifd->recv, (uint8_t *)buf, buf_len,
+                                      errp);
+        qemu_mutex_lock(&multifd->load_bufs_mutex);
+        if (!ret) {
+            return false;
+        }
+        multifd->load_buf_queued_pending_buffers_size -= buf_len;
+        return true;
+    }
     while (buf_len > 0) {
         ssize_t wr_ret;
         int errno_save;
@@ -340,10 +463,14 @@ static bool vfio_load_state_buffer_write(VFIODevice *vbasedev,
         errno_save = errno;
         qemu_mutex_lock(&multifd->load_bufs_mutex);
 
-        if (wr_ret < 0) {
+        if (wr_ret < 0 && errno_save == EINTR) {
+            continue;
+        }
+        if (wr_ret <= 0) {
             error_setg(errp,
                        "%s: writing state buffer %" PRIu32 " failed: %d",
-                       vbasedev->name, multifd->load_buf_idx, errno_save);
+                       vbasedev->name, multifd->load_buf_idx,
+                       wr_ret < 0 ? errno_save : EIO);
             return false;
         }
 
@@ -432,7 +559,10 @@ static bool vfio_load_bufs_thread(void *opaque, bool *should_quit, Error **errp)
             trace_vfio_load_state_device_buffer_end(vbasedev->name);
         }
 
-        multifd->load_buf_idx++;
+        multifd->load_buf_queued_pending_buffers_size -=
+            VFIO_STATE_BUFFER_METADATA_SIZE;
+        g_hash_table_remove(multifd->load_bufs,
+                            GUINT_TO_POINTER(multifd->load_buf_idx++));
     }
 
     if (vfio_load_config_after_iter(vbasedev)) {
@@ -458,6 +588,10 @@ static bool vfio_load_bufs_thread(void *opaque, bool *should_quit, Error **errp)
     ret = true;
 
 thread_exit:
+    if (!ret) {
+        multifd->load_bufs_thread_want_exit = true;
+        vfio_multifd_recv_abort(multifd->recv);
+    }
     /*
      * Notify possibly waiting vfio_load_cleanup_load_bufs_thread() that
      * this thread is exiting.
@@ -514,9 +648,11 @@ int vfio_load_state_config_load_ready(VFIODevice *vbasedev)
 
 static VFIOMultifd *vfio_multifd_new(void)
 {
-    VFIOMultifd *multifd = g_new(VFIOMultifd, 1);
+    VFIOMultifd *multifd = g_new0(VFIOMultifd, 1);
 
-    vfio_state_buffers_init(&multifd->load_bufs);
+    multifd->load_bufs = g_hash_table_new_full(g_direct_hash, g_direct_equal,
+                                              NULL, vfio_state_buffer_clear);
+    multifd->recv = vfio_multifd_recv_new();
 
     qemu_mutex_init(&multifd->load_bufs_mutex);
 
@@ -535,6 +671,31 @@ static VFIOMultifd *vfio_multifd_new(void)
     return multifd;
 }
 
+void vfio_multifd_set_shared(VFIODevice *vbasedev, VFIOMigrationShmem *shmem)
+{
+    VFIOMultifd *multifd = vbasedev->migration->multifd;
+
+    if (multifd) {
+        vfio_multifd_recv_set_shared(multifd->recv, shmem);
+    }
+}
+
+void vfio_multifd_load_state_buffer_abort(void *opaque)
+{
+    VFIODevice *vbasedev = opaque;
+    VFIOMultifd *multifd = vbasedev->migration->multifd;
+
+    if (!multifd) {
+        return;
+    }
+    assert(!bql_locked());
+    QEMU_LOCK_GUARD(&multifd->load_bufs_mutex);
+    multifd->load_bufs_thread_want_exit = true;
+    vfio_multifd_recv_abort(multifd->recv);
+    qemu_cond_broadcast(&multifd->load_bufs_buffer_ready_cond);
+    qemu_cond_broadcast(&multifd->load_bufs_iter_done_cond);
+}
+
 /*
  * Terminates vfio_load_bufs_thread by setting
  * multifd->load_bufs_thread_want_exit and signalling all the conditions
@@ -547,9 +708,9 @@ static void vfio_load_cleanup_load_bufs_thread(VFIOMultifd *multifd)
     /* The lock order is load_bufs_mutex -> BQL so unlock BQL here first */
     bql_unlock();
     WITH_QEMU_LOCK_GUARD(&multifd->load_bufs_mutex) {
+        multifd->load_bufs_thread_want_exit = true;
+        vfio_multifd_recv_abort(multifd->recv);
         while (multifd->load_bufs_thread_running) {
-            multifd->load_bufs_thread_want_exit = true;
-
             qemu_cond_signal(&multifd->load_bufs_buffer_ready_cond);
             qemu_cond_signal(&multifd->load_bufs_iter_done_cond);
             qemu_cond_wait(&multifd->load_bufs_thread_finished_cond,
@@ -565,7 +726,8 @@ static void vfio_multifd_free(VFIOMultifd *multifd)
 
     qemu_cond_destroy(&multifd->load_bufs_thread_finished_cond);
     qemu_cond_destroy(&multifd->load_bufs_iter_done_cond);
-    vfio_state_buffers_destroy(&multifd->load_bufs);
+    g_hash_table_unref(multifd->load_bufs);
+    vfio_multifd_recv_free(multifd->recv);
     qemu_cond_destroy(&multifd->load_bufs_buffer_ready_cond);
     qemu_mutex_destroy(&multifd->load_bufs_mutex);
 
@@ -671,7 +833,8 @@ vfio_save_complete_precopy_thread_config_state(VFIODevice *vbasedev,
     packet = g_malloc0(packet_len);
     packet->version = cpu_to_be32(VFIO_DEVICE_STATE_PACKET_VER_CURRENT);
     packet->idx = cpu_to_be32(idx);
-    packet->flags = cpu_to_be32(VFIO_DEVICE_STATE_CONFIG_STATE);
+    packet->flags = cpu_to_be32(VFIO_DEVICE_STATE_CONFIG_STATE |
+        (vbasedev->migration->shmem ? VFIO_DEVICE_STATE_ORDERED_ADMISSION : 0));
     memcpy(&packet->data, bioc->data, bioc->usage);
 
     if (!multifd_queue_device_state(idstr, instance_id,
@@ -684,6 +847,162 @@ vfio_save_complete_precopy_thread_config_state(VFIODevice *vbasedev,
     vfio_migration_add_bytes_transferred(packet_len);
 
     return true;
+}
+
+typedef struct VFIOMultifdSharedSend {
+    QemuMutex mutex;
+    QemuCond cond;
+    VFIOMigrationShmem *shmem;
+    unsigned pending;
+    int error;
+} VFIOMultifdSharedSend;
+
+typedef struct VFIOMultifdSharedPacket {
+    VFIODeviceStatePacket header;
+    VFIOMigrationShmemLease *lease;
+    VFIOMultifdSharedSend *send;
+} VFIOMultifdSharedPacket;
+
+static void vfio_multifd_shared_send_done(void *opaque, int status)
+{
+    VFIOMultifdSharedPacket *packet = opaque;
+    VFIOMultifdSharedSend *send = packet->send;
+    int ret;
+
+    if (!status && multifd_device_state_save_thread_should_exit()) {
+        status = -ECANCELED;
+    }
+    ret = vfio_migration_shmem_finish_lease(&packet->lease, !status);
+    qemu_mutex_lock(&send->mutex);
+    if (!send->error) {
+        send->error = status ?: ret;
+    }
+    assert(send->pending);
+    send->pending--;
+    qemu_cond_broadcast(&send->cond);
+    qemu_mutex_unlock(&send->mutex);
+    g_free(packet);
+
+    if (status || ret) {
+        multifd_send_abort();
+    }
+}
+
+static int vfio_multifd_shared_send_wait(VFIOMultifdSharedSend *send,
+                                        unsigned limit)
+{
+    QEMU_LOCK_GUARD(&send->mutex);
+
+    while (send->pending >= limit && !send->error &&
+           !multifd_device_state_save_thread_should_exit()) {
+        qemu_cond_timedwait(&send->cond, &send->mutex, 50);
+    }
+    if (send->error) {
+        return send->error;
+    }
+    return multifd_device_state_save_thread_should_exit() ? -ECANCELED : 0;
+}
+
+static bool vfio_multifd_save_shared(SaveCompletePrecopyThreadData *d,
+                                    uint32_t *idx, Error **errp)
+{
+    VFIODevice *vbasedev = d->handler_opaque;
+    VFIOMigration *migration = vbasedev->migration;
+    VFIOMultifdSharedSend send = { 0 };
+    unsigned window;
+    int ret;
+
+    /* Save workers are joined before the device's save_cleanup callback. */
+    send.shmem = vfio_migration_shmem_ref(migration->shmem);
+    window = MIN(vfio_migration_shmem_max_leases(send.shmem),
+                 migrate_multifd_channels());
+    assert(window);
+    qemu_mutex_init(&send.mutex);
+    qemu_cond_init(&send.cond);
+
+    for (*idx = 0; ; (*idx)++) {
+        VFIOMigrationShmemLease *lease = NULL;
+        VFIOMultifdSharedPacket *packet;
+        struct iovec iov[2];
+        uint8_t *buf;
+        size_t size;
+
+        ret = vfio_multifd_shared_send_wait(&send, window);
+        if (ret) {
+            break;
+        }
+        for (;;) {
+            if (multifd_device_state_save_thread_should_exit()) {
+                ret = -ECANCELED;
+                break;
+            }
+            ret = vfio_migration_shmem_acquire_lease(send.shmem,
+                        migration->data_buffer_size, &lease, &buf, &size);
+            if (ret != -EAGAIN && ret != -EINTR) {
+                break;
+            }
+            ret = vfio_migration_shmem_wait(send.shmem, 50);
+            if (ret < 0 && ret != -EINTR) {
+                break;
+            }
+        }
+        if (ret <= 0) {
+            break;
+        }
+        /* Leave a representable final index for the config packet. */
+        if (*idx == UINT32_MAX - 1) {
+            vfio_migration_shmem_finish_lease(&lease, false);
+            ret = -EOVERFLOW;
+            break;
+        }
+        packet = g_new0(VFIOMultifdSharedPacket, 1);
+        packet->header.version =
+            cpu_to_be32(VFIO_DEVICE_STATE_PACKET_VER_CURRENT);
+        packet->header.idx = cpu_to_be32(*idx);
+        packet->header.flags = cpu_to_be32(VFIO_DEVICE_STATE_ORDERED_ADMISSION);
+        packet->lease = lease;
+        packet->send = &send;
+        iov[0] = (struct iovec) {
+            .iov_base = &packet->header,
+            .iov_len = sizeof(packet->header),
+        };
+        iov[1] = (struct iovec) { .iov_base = buf, .iov_len = size };
+        qemu_mutex_lock(&send.mutex);
+        send.pending++;
+        qemu_mutex_unlock(&send.mutex);
+        if (!multifd_queue_device_state_iov(d->idstr, d->instance_id, iov, 2,
+                                            vfio_multifd_shared_send_done,
+                                            packet)) {
+            vfio_multifd_shared_send_done(packet, -ECANCELED);
+            ret = -ECANCELED;
+            break;
+        }
+        vfio_migration_add_bytes_transferred(sizeof(VFIODeviceStatePacket) +
+                                             size);
+    }
+
+    if (!ret) {
+        ret = vfio_multifd_shared_send_wait(&send, 1);
+    }
+    if (ret) {
+        vfio_migration_shmem_abort(send.shmem);
+        multifd_send_abort();
+    }
+    /* Abort wakes I/O; all accepted jobs must complete before we return. */
+    qemu_mutex_lock(&send.mutex);
+    while (send.pending) {
+        qemu_cond_wait(&send.cond, &send.mutex);
+    }
+    ret = ret ?: send.error;
+    qemu_mutex_unlock(&send.mutex);
+    qemu_cond_destroy(&send.cond);
+    qemu_mutex_destroy(&send.mutex);
+    vfio_migration_shmem_unref(send.shmem);
+    if (ret) {
+        error_setg_errno(errp, -ret, "%s: shared multifd transfer failed",
+                         vbasedev->name);
+    }
+    return ret == 0;
 }
 
 /*
@@ -718,6 +1037,13 @@ vfio_multifd_save_complete_precopy_thread(SaveCompletePrecopyThreadData *d,
     if (vfio_migration_set_state(vbasedev, VFIO_DEVICE_STATE_STOP_COPY,
                                  VFIO_DEVICE_STATE_STOP, errp)) {
         goto thread_exit;
+    }
+
+    if (migration->shmem) {
+        if (!vfio_multifd_save_shared(d, &idx, errp)) {
+            goto thread_exit;
+        }
+        goto config_state;
     }
 
     packet = g_malloc0(sizeof(*packet) + migration->data_buffer_size);
@@ -755,6 +1081,7 @@ vfio_multifd_save_complete_precopy_thread(SaveCompletePrecopyThreadData *d,
         vfio_migration_add_bytes_transferred(packet_size);
     }
 
+config_state:
     if (!vfio_save_complete_precopy_thread_config_state(vbasedev,
                                                         d->idstr,
                                                         d->instance_id,
@@ -774,17 +1101,30 @@ int vfio_multifd_switchover_start(VFIODevice *vbasedev)
 {
     VFIOMigration *migration = vbasedev->migration;
     VFIOMultifd *multifd = migration->multifd;
+    int ret = 0;
 
     assert(multifd);
 
     /* The lock order is load_bufs_mutex -> BQL so unlock BQL here first */
     bql_unlock();
     WITH_QEMU_LOCK_GUARD(&multifd->load_bufs_mutex) {
-        assert(!multifd->load_bufs_thread_running);
+        if (multifd->load_bufs_thread_want_exit) {
+            ret = -ECANCELED;
+            break;
+        }
+        if (multifd->load_bufs_thread_running) {
+            ret = -EINVAL;
+            break;
+        }
         multifd->load_bufs_thread_running = true;
+        /* Main-channel pre-copy bytes must precede any direct multifd data. */
+        vfio_multifd_recv_ready(multifd->recv);
     }
     bql_lock();
 
+    if (ret) {
+        return ret;
+    }
     qemu_loadvm_start_load_thread(vfio_load_bufs_thread, vbasedev);
 
     return 0;

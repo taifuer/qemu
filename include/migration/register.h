@@ -15,6 +15,7 @@
 #define MIGRATION_REGISTER_H
 
 #include "hw/core/vmstate-if.h"
+#include "io/channel.h"
 
 typedef struct MigPendingData {
     /* Amount of pending bytes can be transferred in precopy or stopcopy */
@@ -265,6 +266,26 @@ typedef struct SaveVMHandlers {
      */
     bool (*load_state_buffer)(void *opaque, char *buf, size_t len,
                               Error **errp);
+
+    /**
+     * @load_state_buffer_channel (invoked outside the BQL)
+     *
+     * Receive one device state payload directly from a multifd channel.
+     * The callback must consume exactly @len bytes on success. It may run
+     * concurrently on different channels. A missing callback uses the buffered
+     * load_state_buffer operation instead.
+     */
+    bool (*load_state_buffer_channel)(void *opaque, QIOChannel *ioc, size_t len,
+                                     Error **errp);
+
+    /**
+     * @load_state_buffer_abort (invoked outside the BQL)
+     *
+     * Wake device-specific receive waiters before joining multifd threads.
+     * Must not join threads or free state. May run concurrently with receive
+     * callbacks, and may be called without a preceding load_setup.
+     */
+    void (*load_state_buffer_abort)(void *opaque);
 
     /**
      * @load_setup

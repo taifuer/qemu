@@ -18,9 +18,11 @@
 #define GIM_MIG_SHMEM_SOURCE (1U << 0)
 #define GIM_MIG_SHMEM_TARGET (1U << 1)
 #define GIM_MIG_SHMEM_CAP_SHARED (1ULL << 0)
+#define GIM_MIG_SHMEM_CAP_MULTI (1ULL << 1)
 #define GIM_MIG_SHMEM_SPAN_EOF (1U << 0)
 #define GIM_MIG_SHMEM_MODE_STREAM 0
 #define GIM_MIG_SHMEM_MODE_SHARED 1
+#define GIM_MIG_SHMEM_MODE_SHARED_MULTI 2
 
 struct gim_mig_shmem_info {
     __u32 argsz;
@@ -41,6 +43,15 @@ struct gim_mig_shmem_buffer {
     __u32 reserved;
 };
 
+/* QUERY_MULTI is available when QUERY advertises CAP_MULTI. */
+struct gim_mig_shmem_multi_info {
+    __u32 argsz;
+    __u32 flags;
+    __aligned_u64 generation;
+    __u32 max_leases;
+    __u32 reserved;
+};
+
 struct gim_mig_shmem_mode {
     __u32 argsz;
     __u32 flags;
@@ -56,6 +67,9 @@ struct gim_mig_shmem_mode {
  * SPAN_EOF and zero token/offset/length.
  * RELEASE/COMMIT: echo the whole span with flags=0. Partial completion is
  * not supported. On I/O failure terminate the transfer session instead.
+ * In SHARED_MULTI mode, acquire in stream order and complete in any order.
+ * Only a contiguous completed prefix is reclaimed/published. A full lease
+ * queue returns EAGAIN. Final source EOF waits for every lease to finish.
  */
 struct gim_mig_shmem_span {
     __u32 argsz;
@@ -80,5 +94,7 @@ struct gim_mig_shmem_span {
     _IOWR(GIM_MIG_SHMEM_IOCTL_TYPE, 5, struct gim_mig_shmem_span)
 #define GIM_MIG_SHMEM_COMMIT \
     _IOW(GIM_MIG_SHMEM_IOCTL_TYPE, 6, struct gim_mig_shmem_span)
+#define GIM_MIG_SHMEM_QUERY_MULTI \
+    _IOWR(GIM_MIG_SHMEM_IOCTL_TYPE, 7, struct gim_mig_shmem_multi_info)
 
 #endif

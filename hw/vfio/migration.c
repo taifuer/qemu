@@ -134,18 +134,6 @@ static void vfio_migration_set_device_state(VFIODevice *vbasedev,
     vfio_migration_send_event(vbasedev, state, false);
 }
 
-static int vfio_migration_shmem_check_config(VFIODevice *vbasedev, Error **errp)
-{
-    if (vbasedev->migration_shared_buffer == ON_OFF_AUTO_ON &&
-        vfio_multifd_transfer_enabled(vbasedev)) {
-        error_setg(errp, "%s: shared migration requires "
-                   "x-migration-multifd-transfer=off on both hosts",
-                   vbasedev->name);
-        return -EINVAL;
-    }
-    return 0;
-}
-
 static int vfio_migration_shmem_setup(VFIODevice *vbasedev, bool source,
                                       Error **errp)
 {
@@ -153,13 +141,19 @@ static int vfio_migration_shmem_setup(VFIODevice *vbasedev, bool source,
     int ret;
 
     if (vbasedev->type != VFIO_DEVICE_TYPE_PCI ||
-        vbasedev->migration_shared_buffer == ON_OFF_AUTO_OFF ||
-        vfio_multifd_transfer_enabled(vbasedev)) {
+        vbasedev->migration_shared_buffer == ON_OFF_AUTO_OFF) {
         return 0;
     }
-    ret = vfio_migration_shmem_open(&migration->shmem, migration->data_fd,
-                                    source, vbasedev->migration_legacy_amd,
-                                    NULL, NULL, errp);
+    if (vfio_multifd_transfer_enabled(vbasedev)) {
+        ret = vfio_migration_shmem_open_multi(&migration->shmem,
+                                             migration->data_fd, source,
+                                             vbasedev->migration_legacy_amd,
+                                             NULL, NULL, errp);
+    } else {
+        ret = vfio_migration_shmem_open(&migration->shmem, migration->data_fd,
+                                       source, vbasedev->migration_legacy_amd,
+                                       NULL, NULL, errp);
+    }
     if (ret < 0) {
         error_prepend(errp, "%s: ", vbasedev->name);
         return ret;
@@ -168,6 +162,10 @@ static int vfio_migration_shmem_setup(VFIODevice *vbasedev, bool source,
         error_setg(errp, "%s: AMD shared migration ABI is unavailable",
                    vbasedev->name);
         return -EOPNOTSUPP;
+    }
+    if (ret > 0 && !source &&
+        vfio_migration_shmem_is_multi(migration->shmem)) {
+        vfio_multifd_set_shared(vbasedev, migration->shmem);
     }
     trace_vfio_migration_shmem_setup(vbasedev->name, source, ret > 0);
     return 0;
@@ -442,9 +440,9 @@ static void vfio_migration_cleanup(VFIODevice *vbasedev)
 {
     VFIOMigration *migration = vbasedev->migration;
 
+    vfio_migration_shmem_close(&migration->shmem);
     close(migration->data_fd);
     migration->data_fd = -1;
-    vfio_migration_shmem_close(&migration->shmem);
 }
 
 static bool vfio_migration_check_overflow(VFIODevice *vbasedev, uint64_t size,
@@ -748,11 +746,6 @@ static int vfio_save_setup(QEMUFile *f, void *opaque, Error **errp)
     if (!vfio_multifd_setup(vbasedev, false, errp)) {
         return -EINVAL;
     }
-    ret = vfio_migration_shmem_check_config(vbasedev, errp);
-    if (ret) {
-        return ret;
-    }
-
     qemu_put_be64(f, VFIO_MIG_FLAG_DEV_SETUP_STATE);
 
     vfio_query_stop_copy_size(vbasedev);
@@ -1003,11 +996,6 @@ static int vfio_load_setup(QEMUFile *f, void *opaque, Error **errp)
     if (!vfio_multifd_setup(vbasedev, true, errp)) {
         return -EINVAL;
     }
-    ret = vfio_migration_shmem_check_config(vbasedev, errp);
-    if (ret) {
-        return ret;
-    }
-
     ret = vfio_migration_set_state(vbasedev, VFIO_DEVICE_STATE_RESUMING,
                                    migration->device_state, errp);
     if (ret) {
@@ -1141,6 +1129,8 @@ static const SaveVMHandlers savevm_vfio_handlers = {
      * Multifd support
      */
     .load_state_buffer = vfio_multifd_load_state_buffer,
+    .load_state_buffer_channel = vfio_multifd_load_state_buffer_channel,
+    .load_state_buffer_abort = vfio_multifd_load_state_buffer_abort,
     .switchover_start = vfio_switchover_start,
     .save_complete_precopy_thread = vfio_multifd_save_complete_precopy_thread,
 };

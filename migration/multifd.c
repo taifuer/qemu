@@ -13,6 +13,7 @@
 #include "qemu/osdep.h"
 #include "qemu/cutils.h"
 #include "qemu/iov.h"
+#include "qemu/main-loop.h"
 #include "qemu/rcu.h"
 #include "exec/target_page.h"
 #include "system/system.h"
@@ -45,7 +46,7 @@ typedef struct {
     uint64_t unused2[4];    /* Reserved for future use */
 } __attribute__((packed)) MultiFDInit_t;
 
-struct {
+static struct MultiFDSendState {
     MultiFDSendParams *params;
 
     /* multifd_send() body is not thread safe, needs serialization */
@@ -73,6 +74,9 @@ struct {
      * We will use atomic operations.  Only valid values are 0 and 1.
      */
     int exiting;
+    int abort_started;
+    /* Published after all channels and device submission state are ready. */
+    bool setup_complete;
     /* multifd ops */
     const MultiFDMethods *ops;
 } *multifd_send_state;
@@ -310,9 +314,10 @@ static int multifd_recv_unfill_packet(MultiFDRecvParams *p, Error **errp)
     return multifd_recv_unfill_packet_ram(p, errp);
 }
 
-static bool multifd_send_should_exit(void)
+bool multifd_send_should_exit(void)
 {
-    return qatomic_read(&multifd_send_state->exiting);
+    return qatomic_read(&multifd_send_state->exiting) ||
+           migration_has_failed(migrate_get_current());
 }
 
 static bool multifd_recv_should_exit(void)
@@ -359,6 +364,9 @@ bool multifd_send(MultiFDSendData **send_data)
 
     QEMU_LOCK_GUARD(&multifd_send_state->multifd_send_mutex);
 
+    if (multifd_send_should_exit()) {
+        return false;
+    }
     /* We wait here, until at least one channel is ready */
     qemu_sem_wait(&multifd_send_state->channels_ready);
 
@@ -411,6 +419,35 @@ bool multifd_send(MultiFDSendData **send_data)
     return true;
 }
 
+void multifd_send_abort(void)
+{
+    struct MultiFDSendState *state =
+        qatomic_load_acquire(&multifd_send_state);
+
+    if (!state) {
+        return;
+    }
+    qatomic_set(&state->exiting, 1);
+
+    /* No borrowed payload can exist before setup has completed. */
+    if (!qatomic_load_acquire(&state->setup_complete)) {
+        return;
+    }
+    if (qatomic_xchg(&state->abort_started, 1)) {
+        return;
+    }
+    for (int i = 0; i < migrate_multifd_channels(); i++) {
+        MultiFDSendParams *p = &state->params[i];
+
+        if (p->c) {
+            qio_channel_shutdown(p->c, QIO_CHANNEL_SHUTDOWN_BOTH, NULL);
+        }
+        qemu_sem_post(&p->sem);
+        multifd_send_kick_main(p);
+    }
+    multifd_device_state_send_wake();
+}
+
 /* Multifd send side hit an error; remember it and prepare to quit */
 static void multifd_send_error_propagate(Error *err)
 {
@@ -434,6 +471,7 @@ static void multifd_send_error_propagate(Error *err)
         migrate_set_state(&s->state, s->state,
                           MIGRATION_STATUS_FAILING);
     }
+    multifd_send_abort();
 }
 
 /*
@@ -565,8 +603,7 @@ static void multifd_send_cleanup_state(void)
     qemu_mutex_destroy(&multifd_send_state->multifd_send_mutex);
     g_free(multifd_send_state->params);
     multifd_send_state->params = NULL;
-    g_free(multifd_send_state);
-    multifd_send_state = NULL;
+    g_free(qatomic_xchg(&multifd_send_state, NULL));
 }
 
 void multifd_send_shutdown(void)
@@ -615,6 +652,13 @@ int multifd_send_sync_main(MultiFDSyncReq req)
     bool flush_zero_copy;
 
     assert(req != MULTIFD_SYNC_NONE);
+
+    /*
+     * A SYNC must be a consistent cut across all channels. Device producers
+     * may submit concurrently with RAM completion; keep dispatch excluded
+     * until every channel has acknowledged its barrier.
+     */
+    QEMU_LOCK_GUARD(&multifd_send_state->multifd_send_mutex);
 
     thread_count = migrate_multifd_channels();
     flush_zero_copy = migrate_zero_copy_send();
@@ -732,6 +776,10 @@ static void *multifd_send_thread(void *opaque)
             qatomic_add(&mig_stats.multifd_bytes, total_size);
 
             p->next_packet_size = 0;
+            p->iovs_num = 0;
+            if (is_device_state) {
+                multifd_device_state_send_complete(&p->data->u.device_state, 0);
+            }
             multifd_send_data_clear(p->data);
 
             /*
@@ -776,10 +824,24 @@ out:
     }
 
     /*
-     * Always kick the main thread: The main thread might wait on this thread
-     * while another thread encounters an error and signals this thread to exit.
+     * Producers may be waiting for their leases before they can be joined.
+     * Complete abandoned jobs here, not only in the later channel teardown.
      */
     multifd_send_kick_main(p);
+    /*
+     * A dispatcher may have passed its last exit check before the failure.
+     * Let it finish exchanging p->data, without holding the dispatch lock
+     * while calling a provider's completion callback.
+     */
+    qemu_mutex_lock(&multifd_send_state->multifd_send_mutex);
+    qemu_mutex_unlock(&multifd_send_state->multifd_send_mutex);
+    p->iovs_num = 0;
+    if (multifd_payload_device_state(p->data)) {
+        multifd_device_state_send_complete(&p->data->u.device_state,
+                                           ret ? -EIO : -ECANCELED);
+    }
+    multifd_send_data_clear(p->data);
+    qatomic_store_release(&p->pending_job, false);
 
     rcu_unregister_thread();
     trace_multifd_send_thread_end(p->id, p->packets_sent);
@@ -928,12 +990,12 @@ bool multifd_send_setup(void)
     }
 
     thread_count = migrate_multifd_channels();
-    multifd_send_state = g_malloc0(sizeof(*multifd_send_state));
+    qatomic_store_release(&multifd_send_state,
+                           g_new0(struct MultiFDSendState, 1));
     multifd_send_state->params = g_new0(MultiFDSendParams, thread_count);
     qemu_mutex_init(&multifd_send_state->multifd_send_mutex);
     qemu_sem_init(&multifd_send_state->channels_created, 0);
     qemu_sem_init(&multifd_send_state->channels_ready, 0);
-    qatomic_set(&multifd_send_state->exiting, 0);
     multifd_send_state->ops = multifd_ops[migrate_multifd_compression()];
 
     for (i = 0; i < thread_count; i++) {
@@ -988,6 +1050,11 @@ bool multifd_send_setup(void)
     }
 
     multifd_device_state_send_setup();
+    qatomic_store_release(&multifd_send_state->setup_complete, true);
+
+    if (multifd_send_should_exit()) {
+        multifd_send_abort();
+    }
 
     return true;
 
@@ -1074,6 +1141,9 @@ static void multifd_recv_terminate_threads(Error *err)
     for (i = 0; i < migrate_multifd_channels(); i++) {
         MultiFDRecvParams *p = &multifd_recv_state->params[i];
 
+        /* Release the main thread even if this channel never reached SYNC. */
+        qemu_sem_post(&multifd_recv_state->sem_sync);
+
         /*
          * The migration thread and channels interact differently
          * depending on the presence of packets.
@@ -1107,6 +1177,13 @@ static void multifd_recv_terminate_threads(Error *err)
             qio_channel_shutdown(p->c, QIO_CHANNEL_SHUTDOWN_BOTH, NULL);
         }
     }
+
+    /*
+     * Wake device admission waiters before cleanup joins receive threads.
+     * Do this after releasing channel/main waits: a device load thread may
+     * hold its receive lock while waiting for the main thread to drop BQL.
+     */
+    qemu_loadvm_abort_state_buffers();
 }
 
 void multifd_recv_shutdown(void)
@@ -1152,10 +1229,20 @@ static void multifd_recv_cleanup_state(void)
 
 void multifd_recv_cleanup(void)
 {
+    bool locked;
     int i;
 
     if (!migrate_multifd()) {
         return;
+    }
+    /*
+     * A receive thread may already be aborting device waiters. Their receive
+     * lock can be held by a load thread waiting for BQL, so joining that
+     * receiver with BQL held would deadlock even if exiting is already set.
+     */
+    locked = bql_locked();
+    if (locked) {
+        bql_unlock();
     }
     multifd_recv_terminate_threads(NULL);
     for (i = 0; i < migrate_multifd_channels(); i++) {
@@ -1164,6 +1251,9 @@ void multifd_recv_cleanup(void)
         if (p->thread_created) {
             qemu_thread_join(&p->thread);
         }
+    }
+    if (locked) {
+        bql_lock();
     }
     for (i = 0; i < migrate_multifd_channels(); i++) {
         multifd_recv_cleanup_channel(&multifd_recv_state->params[i]);
@@ -1177,7 +1267,7 @@ void multifd_recv_sync_main(void)
     bool file_based = !multifd_use_packets();
     int i;
 
-    if (!migrate_multifd()) {
+    if (!migrate_multifd() || multifd_recv_should_exit()) {
         return;
     }
 
@@ -1206,6 +1296,9 @@ void multifd_recv_sync_main(void)
     for (i = 0; i < thread_count; i++) {
         trace_multifd_recv_sync_main_wait(i);
         qemu_sem_wait(&multifd_recv_state->sem_sync);
+        if (multifd_recv_should_exit()) {
+            return;
+        }
     }
 
     if (file_based) {
@@ -1235,30 +1328,15 @@ void multifd_recv_sync_main(void)
 
 static int multifd_device_state_recv(MultiFDRecvParams *p, Error **errp)
 {
-    g_autofree char *dev_state_buf = NULL;
-    int ret;
-
-    dev_state_buf = g_malloc(p->next_packet_size);
-
-    ret = qio_channel_read_all(p->c, dev_state_buf, p->next_packet_size, errp);
-    if (ret != 0) {
-        return ret;
-    }
-
     if (p->packet_dev_state->idstr[sizeof(p->packet_dev_state->idstr) - 1]
         != 0) {
         error_setg(errp, "unterminated multifd device state idstr");
         return -1;
     }
 
-    if (!qemu_loadvm_load_state_buffer(p->packet_dev_state->idstr,
-                                       p->packet_dev_state->instance_id,
-                                       dev_state_buf, p->next_packet_size,
-                                       errp)) {
-        ret = -1;
-    }
-
-    return ret;
+    return qemu_loadvm_load_state_buffer_channel(
+        p->packet_dev_state->idstr, p->packet_dev_state->instance_id,
+        p->c, p->next_packet_size, errp) ? 0 : -1;
 }
 
 static int multifd_ram_state_recv(MultiFDRecvParams *p, Error **errp)

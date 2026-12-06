@@ -3843,9 +3843,11 @@ F: tests/data/vmstate-static-checker/
 F: tests/qtest/migration/
 F: tests/qtest/migration-*
 F: tests/unit/test-qemu-file.c
+F: tests/unit/test-multifd-device-state.c
 F: docs/devel/migration/
 F: qapi/migration.json
 F: tests/migration-stress/
+F: tests/migration-shmem-smoke.py
 F: util/userfaultfd.c
 
 RDMA Migration

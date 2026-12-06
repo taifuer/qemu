@@ -72,7 +72,8 @@ static int multifd_nocomp_send_setup(MultiFDSendParams *p, Error **errp)
 
     if (!migrate_mapped_ram()) {
         /* We need one extra place for the packet header */
-        p->iov = g_new0(struct iovec, page_count + 1);
+        /* Device state may have a separate prefix and borrowed payload. */
+        p->iov = g_new0(struct iovec, MAX(page_count + 1, 3));
     } else {
         p->iov = g_new0(struct iovec, page_count);
     }

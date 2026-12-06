@@ -80,5 +80,10 @@ int qemu_savevm_state_non_iterable_early(QEMUFile *f,
                                          Error **errp);
 bool qemu_loadvm_load_state_buffer(const char *idstr, uint32_t instance_id,
                                    char *buf, size_t len, Error **errp);
+bool qemu_loadvm_load_state_buffer_channel(const char *idstr,
+                                         uint32_t instance_id,
+                                         QIOChannel *ioc, size_t len,
+                                         Error **errp);
+void qemu_loadvm_abort_state_buffers(void);
 
 #endif

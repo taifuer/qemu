@@ -1517,6 +1517,7 @@ void migration_cancel(void)
                 qemu_file_shutdown(s->to_dst_file);
             }
         }
+        multifd_send_abort();
     }
 
     /*

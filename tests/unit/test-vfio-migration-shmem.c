@@ -3,17 +3,22 @@
 #include <sys/mman.h>
 #include "qapi/error.h"
 #include "qemu/memfd.h"
+#include "qemu/thread.h"
 #include "hw/vfio/migration-shmem.h"
 #include "hw/vfio/gim-mig-shmem.h"
 
 typedef struct FakeDriver {
     struct gim_mig_shmem_info info;
     struct gim_mig_shmem_span lease;
+    struct gim_mig_shmem_span leases[16];
     int memfd;
+    int control_fd;
     int exported_fd;
     uint8_t *driver_map;
     bool source;
     bool active;
+    bool multi;
+    bool duplicate_error;
     bool eof;
     bool mapped;
     bool map_error;
@@ -23,11 +28,14 @@ typedef struct FakeDriver {
     int finish_count;
     int mode_count;
     int close_count;
+    int data_close_count;
     int unmap_count;
     int prot;
     int wait_timeout;
     int wait_result;
     uint64_t next_token;
+    unsigned max_leases;
+    unsigned active_leases;
     size_t offset;
 } FakeDriver;
 
@@ -35,7 +43,9 @@ static void fake_init(FakeDriver *d, bool source)
 {
     memset(d, 0, sizeof(*d));
     d->source = source;
+    d->control_fd = -1;
     d->exported_fd = -1;
+    d->max_leases = 4;
     d->info = (struct gim_mig_shmem_info) {
         .argsz = sizeof(d->info),
         .flags = source ? GIM_MIG_SHMEM_SOURCE : GIM_MIG_SHMEM_TARGET,
@@ -57,6 +67,7 @@ static void fake_init(FakeDriver *d, bool source)
 static void fake_destroy(FakeDriver *d)
 {
     g_assert_false(d->mapped);
+    g_assert_cmpint(d->control_fd, ==, -1);
     munmap(d->driver_map, 2 * qemu_real_host_page_size());
     close(d->memfd);
 }
@@ -65,13 +76,23 @@ static int fake_control(void *opaque, int fd, unsigned long cmd, void *arg)
 {
     FakeDriver *d = opaque;
 
-    g_assert_cmpint(fd, ==, 12345); /* borrowed data fd must never be closed */
+    g_assert_cmpint(fd, ==, cmd == GIM_MIG_SHMEM_QUERY ||
+                            cmd == GIM_MIG_SHMEM_QUERY_MULTI ?
+                            12345 : d->control_fd);
     if (cmd == d->fail_cmd) {
         return -d->fail_errno;
     }
     switch (cmd) {
     case GIM_MIG_SHMEM_QUERY:
         *(struct gim_mig_shmem_info *)arg = d->info;
+        return 0;
+    case GIM_MIG_SHMEM_QUERY_MULTI:
+        *(struct gim_mig_shmem_multi_info *)arg =
+            (struct gim_mig_shmem_multi_info) {
+                .argsz = sizeof(struct gim_mig_shmem_multi_info),
+                .generation = d->info.generation,
+                .max_leases = d->max_leases,
+            };
         return 0;
     case GIM_MIG_SHMEM_GET_BUFFER:
     {
@@ -89,7 +110,10 @@ static int fake_control(void *opaque, int fd, unsigned long cmd, void *arg)
 
         g_assert_true(d->mapped);
         g_assert_cmpuint(m->generation, ==, d->info.generation);
-        g_assert_cmpuint(m->mode, ==, GIM_MIG_SHMEM_MODE_SHARED);
+        d->multi = m->mode == GIM_MIG_SHMEM_MODE_SHARED_MULTI;
+        g_assert_cmpuint(m->mode, ==, d->multi ?
+                        GIM_MIG_SHMEM_MODE_SHARED_MULTI :
+                        GIM_MIG_SHMEM_MODE_SHARED);
         d->mode_count++;
         return 0;
     }
@@ -100,7 +124,9 @@ static int fake_control(void *opaque, int fd, unsigned long cmd, void *arg)
 
         g_assert_cmpuint(cmd, ==, d->source ? GIM_MIG_SHMEM_PEEK :
                                              GIM_MIG_SHMEM_RESERVE);
-        g_assert_false(d->active);
+        if (!d->multi) {
+            g_assert_false(d->active);
+        }
         if (d->eof) {
             span->flags = GIM_MIG_SHMEM_SPAN_EOF;
             span->token = span->offset = span->length = 0;
@@ -127,6 +153,12 @@ static int fake_control(void *opaque, int fd, unsigned long cmd, void *arg)
             break;
         }
         d->lease = *span;
+        if (d->multi) {
+            g_assert_cmpuint(d->active_leases, <, d->max_leases);
+            d->leases[span->token % G_N_ELEMENTS(d->leases)] = *span;
+            d->active_leases++;
+            d->offset = (span->offset + span->length) % d->info.size;
+        }
         d->active = true;
         return 0;
     }
@@ -135,10 +167,21 @@ static int fake_control(void *opaque, int fd, unsigned long cmd, void *arg)
         g_assert_cmpuint(cmd, ==, d->source ? GIM_MIG_SHMEM_RELEASE :
                                              GIM_MIG_SHMEM_COMMIT);
         g_assert_true(d->active);
-        g_assert_cmpmem(arg, sizeof(d->lease), &d->lease, sizeof(d->lease));
+        if (d->multi) {
+            struct gim_mig_shmem_span *span = arg;
+            struct gim_mig_shmem_span *saved =
+                &d->leases[span->token % G_N_ELEMENTS(d->leases)];
+
+            g_assert_cmpmem(arg, sizeof(*saved), saved, sizeof(*saved));
+            memset(saved, 0, sizeof(*saved));
+            d->active_leases--;
+            d->active = d->active_leases != 0;
+        } else {
+            g_assert_cmpmem(arg, sizeof(d->lease), &d->lease, sizeof(d->lease));
+            d->offset = (d->lease.offset + d->lease.length) % d->info.size;
+            d->active = false;
+        }
         d->finish_count++;
-        d->offset = (d->lease.offset + d->lease.length) % d->info.size;
-        d->active = false;
         return 0;
     default:
         g_assert_not_reached();
@@ -176,6 +219,12 @@ static void fake_close(void *opaque, int fd)
 {
     FakeDriver *d = opaque;
 
+    if (fd == d->control_fd) {
+        g_assert_cmpint(close(fd), ==, 0);
+        d->control_fd = -1;
+        d->data_close_count++;
+        return;
+    }
     g_assert_cmpint(fd, ==, d->exported_fd);
     g_assert_cmpint(close(fd), ==, 0);
     d->close_count++;
@@ -185,10 +234,23 @@ static int fake_wait(void *opaque, int fd, bool source, int timeout_ms)
 {
     FakeDriver *d = opaque;
 
-    g_assert_cmpint(fd, ==, 12345);
+    g_assert_cmpint(fd, ==, d->control_fd);
     g_assert_cmpint(source, ==, d->source);
     d->wait_timeout = timeout_ms;
     return d->wait_result;
+}
+
+static int fake_duplicate(void *opaque, int fd)
+{
+    FakeDriver *d = opaque;
+
+    g_assert_cmpint(fd, ==, 12345);
+    if (d->duplicate_error) {
+        return -EMFILE;
+    }
+    d->control_fd = fcntl(d->memfd, F_DUPFD_CLOEXEC, 0);
+    g_assert_cmpint(d->control_fd, >=, 0);
+    return d->control_fd;
 }
 
 static const VFIOMigrationShmemOps fake_ops = {
@@ -197,6 +259,7 @@ static const VFIOMigrationShmemOps fake_ops = {
     .unmap = fake_unmap,
     .close = fake_close,
     .wait = fake_wait,
+    .duplicate = fake_duplicate,
 };
 
 static VFIOMigrationShmem *open_fake(FakeDriver *d)
@@ -430,6 +493,257 @@ static void test_empty_and_wait(void)
     fake_destroy(&d);
 }
 
+static VFIOMigrationShmem *open_fake_multi(FakeDriver *d)
+{
+    VFIOMigrationShmem *s = NULL;
+
+    d->info.features |= GIM_MIG_SHMEM_CAP_MULTI;
+    g_assert_cmpint(vfio_migration_shmem_open_multi(&s, 12345, d->source,
+                                                  false, &fake_ops, d,
+                                                  &error_abort), ==, 1);
+    g_assert_true(vfio_migration_shmem_is_multi(s));
+    g_assert_cmpuint(vfio_migration_shmem_max_leases(s), ==, d->max_leases);
+    return s;
+}
+
+static void test_multi_transfer(gconstpointer opaque)
+{
+    bool source = GPOINTER_TO_INT(opaque);
+    FakeDriver d;
+    VFIOMigrationShmem *s;
+    VFIOMigrationShmemLease *first = NULL, *second = NULL, *extra = NULL;
+    uint8_t *a, *b, *unused;
+    size_t len, unused_len;
+
+    fake_init(&d, source);
+    d.max_leases = 2;
+    s = open_fake_multi(&d);
+    g_assert_cmpint(vfio_migration_shmem_acquire_lease(s, 512, &first,
+                                                     &a, &len), ==, 1);
+    g_assert_cmpint(vfio_migration_shmem_acquire_lease(s, 512, &second,
+                                                     &b, &len), ==, 1);
+    g_assert_true(b == a + 512);
+    g_assert_cmpint(vfio_migration_shmem_acquire_lease(s, 512, &extra,
+                                                     &unused, &unused_len),
+                    ==, -EAGAIN);
+    g_assert_null(extra);
+    if (!source) {
+        memset(a, 0x12, 512);
+        memset(b, 0x34, 512);
+        g_assert_cmpmem(d.driver_map, 512, a, 512);
+        g_assert_cmpmem(d.driver_map + 512, 512, b, 512);
+    }
+    g_assert_cmpint(vfio_migration_shmem_finish_lease(&second, true), ==, 0);
+    g_assert_cmpint(vfio_migration_shmem_finish_lease(&first, true), ==, 0);
+    g_assert_null(first);
+    g_assert_null(second);
+    g_assert_cmpint(d.finish_count, ==, 2);
+    vfio_migration_shmem_close(&s);
+    g_assert_cmpint(d.data_close_count, ==, 1);
+    fake_destroy(&d);
+}
+
+static void test_multi_close_pending(gconstpointer opaque)
+{
+    FakeDriver d;
+    VFIOMigrationShmem *s;
+    VFIOMigrationShmemLease *first = NULL, *second = NULL;
+    uint8_t *a, *b;
+    size_t len;
+
+    fake_init(&d, GPOINTER_TO_INT(opaque));
+    s = open_fake_multi(&d);
+    g_assert_cmpint(vfio_migration_shmem_acquire_lease(s, 512, &first,
+                                                     &a, &len), ==, 1);
+    g_assert_cmpint(vfio_migration_shmem_acquire_lease(s, 512, &second,
+                                                     &b, &len), ==, 1);
+    vfio_migration_shmem_close(&s);
+    g_assert_null(s);
+    g_assert_true(d.mapped);
+    g_assert_cmpint(fcntl(d.control_fd, F_GETFD), >=, 0);
+    g_assert_cmpmem(a, 512, d.driver_map, 512);
+    g_assert_cmpint(vfio_migration_shmem_finish_lease(&second, true),
+                    ==, -ECANCELED);
+    g_assert_true(d.mapped);
+    g_assert_cmpint(vfio_migration_shmem_finish_lease(&first, true),
+                    ==, -ECANCELED);
+    g_assert_cmpint(d.finish_count, ==, 0);
+    g_assert_cmpint(d.unmap_count, ==, 1);
+    g_assert_cmpint(d.data_close_count, ==, 1);
+    fake_destroy(&d);
+}
+
+static void test_multi_failed_transfer(void)
+{
+    FakeDriver d;
+    VFIOMigrationShmem *s;
+    VFIOMigrationShmemLease *first = NULL, *second = NULL;
+    uint8_t *buf;
+    size_t len;
+
+    fake_init(&d, false);
+    s = open_fake_multi(&d);
+    g_assert_cmpint(vfio_migration_shmem_acquire_lease(s, 512, &first,
+                                                     &buf, &len), ==, 1);
+    memset(buf, 0x9a, 128); /* Model a truncated network transfer. */
+    g_assert_cmpint(vfio_migration_shmem_acquire_lease(s, 512, &second,
+                                                     &buf, &len), ==, 1);
+    g_assert_cmpint(vfio_migration_shmem_finish_lease(&first, false),
+                    ==, -ECANCELED);
+    g_assert_cmpint(vfio_migration_shmem_finish_lease(&second, true),
+                    ==, -ECANCELED);
+    g_assert_cmpint(vfio_migration_shmem_wait(s, 50), ==, -ECANCELED);
+    g_assert_cmpint(d.finish_count, ==, 0);
+    vfio_migration_shmem_close(&s);
+    fake_destroy(&d);
+}
+
+static void test_multi_invalid_span(void)
+{
+    for (int bad = 0; bad < 3; bad++) {
+        FakeDriver d;
+        VFIOMigrationShmem *s;
+        VFIOMigrationShmemLease *first = NULL, *second = NULL;
+        uint8_t *buf;
+        size_t len;
+
+        fake_init(&d, true);
+        s = open_fake_multi(&d);
+        g_assert_cmpint(vfio_migration_shmem_acquire_lease(s, 512, &first,
+                                                         &buf, &len), ==, 1);
+        if (bad == 0) {
+            d.offset = 0; /* Overlap an outstanding network read. */
+        } else if (bad == 1) {
+            d.next_token = 0; /* Duplicate a live identity. */
+        } else {
+            d.eof = true; /* EOF while a borrowed span is outstanding. */
+        }
+        g_assert_cmpint(vfio_migration_shmem_acquire_lease(s, 512, &second,
+                                                         &buf, &len),
+                        ==, -EINVAL);
+        g_assert_null(second);
+        g_assert_cmpint(vfio_migration_shmem_finish_lease(&first, true),
+                        ==, -EIO);
+        g_assert_cmpint(d.finish_count, ==, 0);
+        vfio_migration_shmem_close(&s);
+        fake_destroy(&d);
+    }
+}
+
+static void test_multi_negotiation(void)
+{
+    FakeDriver d;
+    VFIOMigrationShmem *s = NULL;
+    Error *err = NULL;
+
+    fake_init(&d, true);
+    g_assert_cmpint(vfio_migration_shmem_open_multi(&s, 12345, true, false,
+                                                  &fake_ops, &d, &err), ==, 0);
+    g_assert_null(err);
+    d.info.features |= GIM_MIG_SHMEM_CAP_MULTI;
+    d.max_leases = 1;
+    g_assert_cmpint(vfio_migration_shmem_open_multi(&s, 12345, true, false,
+                                                  &fake_ops, &d, &err),
+                    ==, -EINVAL);
+    g_clear_pointer(&err, error_free);
+    d.max_leases = 4;
+    d.fail_cmd = GIM_MIG_SHMEM_QUERY_MULTI;
+    d.fail_errno = EOPNOTSUPP;
+    g_assert_cmpint(vfio_migration_shmem_open_multi(&s, 12345, true, false,
+                                                  &fake_ops, &d, &err),
+                    ==, -EOPNOTSUPP);
+    g_assert_nonnull(err);
+    error_free(err);
+    g_assert_cmpint(d.mode_count, ==, 0);
+    g_assert_cmpint(d.control_fd, ==, -1);
+    fake_destroy(&d);
+}
+
+static void test_duplicate_failure(void)
+{
+    FakeDriver d;
+    VFIOMigrationShmem *s = NULL;
+    Error *err = NULL;
+
+    fake_init(&d, true);
+    d.duplicate_error = true;
+    g_assert_cmpint(vfio_migration_shmem_open(&s, 12345, true, false,
+                                             &fake_ops, &d, &err), ==, -EMFILE);
+    g_assert_nonnull(err);
+    error_free(err);
+    g_assert_null(s);
+    g_assert_cmpint(d.mode_count, ==, 0);
+    g_assert_cmpint(d.close_count, ==, 0);
+    fake_destroy(&d);
+}
+
+static void test_wait_reference(void)
+{
+    FakeDriver d;
+    VFIOMigrationShmem *s, *waiter;
+
+    fake_init(&d, true);
+    s = open_fake_multi(&d);
+    waiter = vfio_migration_shmem_ref(s);
+    vfio_migration_shmem_close(&s);
+    g_assert_true(d.mapped);
+    g_assert_cmpint(vfio_migration_shmem_wait(waiter, 50), ==, -ECANCELED);
+    vfio_migration_shmem_unref(waiter);
+    g_assert_cmpint(d.unmap_count, ==, 1);
+    fake_destroy(&d);
+}
+
+typedef struct FinishThread {
+    QemuThread thread;
+    QemuSemaphore *start;
+    VFIOMigrationShmemLease *lease;
+    int result;
+} FinishThread;
+
+static void *finish_thread(void *opaque)
+{
+    FinishThread *thread = opaque;
+
+    qemu_sem_wait(thread->start);
+    thread->result = vfio_migration_shmem_finish_lease(&thread->lease, true);
+    return NULL;
+}
+
+static void test_multi_concurrent_close(void)
+{
+    FakeDriver d;
+    VFIOMigrationShmem *s;
+    QemuSemaphore start;
+    FinishThread threads[4] = { 0 };
+    uint8_t *buf;
+    size_t len;
+
+    fake_init(&d, true);
+    s = open_fake_multi(&d);
+    qemu_sem_init(&start, 0);
+    for (size_t i = 0; i < G_N_ELEMENTS(threads); i++) {
+        threads[i].start = &start;
+        g_assert_cmpint(vfio_migration_shmem_acquire_lease(s, 512,
+                                  &threads[i].lease, &buf, &len), ==, 1);
+        qemu_thread_create(&threads[i].thread, "shmem-completion",
+                           finish_thread, &threads[i], QEMU_THREAD_JOINABLE);
+    }
+    vfio_migration_shmem_close(&s);
+    g_assert_true(d.mapped);
+    for (size_t i = 0; i < G_N_ELEMENTS(threads); i++) {
+        qemu_sem_post(&start);
+    }
+    for (size_t i = 0; i < G_N_ELEMENTS(threads); i++) {
+        qemu_thread_join(&threads[i].thread);
+        g_assert_cmpint(threads[i].result, ==, -ECANCELED);
+    }
+    qemu_sem_destroy(&start);
+    g_assert_cmpint(d.finish_count, ==, 0);
+    g_assert_cmpint(d.data_close_count, ==, 1);
+    g_assert_cmpint(d.unmap_count, ==, 1);
+    fake_destroy(&d);
+}
+
 int main(int argc, char **argv)
 {
     g_test_init(&argc, &argv, NULL);
@@ -448,5 +762,22 @@ int main(int argc, char **argv)
                          test_unfinished_lease);
     g_test_add_func("/vfio-shmem/finish-failure", test_finish_failure);
     g_test_add_func("/vfio-shmem/empty-and-wait", test_empty_and_wait);
+    g_test_add_data_func("/vfio-shmem/multi/source", GINT_TO_POINTER(true),
+                         test_multi_transfer);
+    g_test_add_data_func("/vfio-shmem/multi/target", GINT_TO_POINTER(false),
+                         test_multi_transfer);
+    g_test_add_data_func("/vfio-shmem/multi/source-close",
+                         GINT_TO_POINTER(true),
+                         test_multi_close_pending);
+    g_test_add_data_func("/vfio-shmem/multi/target-close",
+                         GINT_TO_POINTER(false),
+                         test_multi_close_pending);
+    g_test_add_func("/vfio-shmem/multi/truncated", test_multi_failed_transfer);
+    g_test_add_func("/vfio-shmem/multi/invalid-span", test_multi_invalid_span);
+    g_test_add_func("/vfio-shmem/multi/negotiation", test_multi_negotiation);
+    g_test_add_func("/vfio-shmem/duplicate-failure", test_duplicate_failure);
+    g_test_add_func("/vfio-shmem/multi/wait-reference", test_wait_reference);
+    g_test_add_func("/vfio-shmem/multi/concurrent-close",
+                     test_multi_concurrent_close);
     return g_test_run();
 }

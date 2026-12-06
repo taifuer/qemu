@@ -4088,7 +4088,7 @@ static void vfio_pci_class_init(ObjectClass *klass, const void *data)
     object_class_property_set_description(klass,
                                           "x-migration-shared-buffer",
                                           "Use the experimental AMD shared migration buffer "
-                                          "ABI on the main channel");
+                                          "ABI");
     object_class_property_set_description(klass, /* 10.1 */
                                           "x-migration-max-queued-buffers-size",
                                           "Maximum size of in-flight VFIO "

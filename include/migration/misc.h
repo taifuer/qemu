@@ -147,6 +147,20 @@ typedef struct SaveCompletePrecopyThreadData {
 
 bool multifd_queue_device_state(char *idstr, uint32_t instance_id,
                                 char *data, size_t len);
+typedef void (*MultiFDDeviceStateDone)(void *opaque, int status);
+/*
+ * Borrow up to two payload iovecs until done(opaque, status). Only descriptors
+ * are copied. A successful submission invokes done exactly once, possibly
+ * before this function returns; status is zero after the channel has consumed
+ * all bytes, or negative on failure. A rejected submission does not invoke done
+ * and leaves ownership with the caller. Call without BQL or provider locks.
+ * The callback runs without dispatch locks and must not submit another job.
+ */
+bool multifd_queue_device_state_iov(const char *idstr, uint32_t instance_id,
+                                   const struct iovec *iov, unsigned niov,
+                                   MultiFDDeviceStateDone done, void *opaque);
+/* Interrupt channel I/O and dispatch waits; does not join any thread. */
+void multifd_send_abort(void);
 bool multifd_device_state_supported(void);
 
 void

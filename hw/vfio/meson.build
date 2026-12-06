@@ -28,6 +28,7 @@ system_ss.add(when: 'CONFIG_VFIO', if_true: files(
   'device.c',
   'migration.c',
   'migration-multifd.c',
+  'migration-multifd-recv.c',
   'migration-shmem.c',
   'region.c',
 ))

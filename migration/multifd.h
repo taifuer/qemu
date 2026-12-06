@@ -14,6 +14,7 @@
 #define QEMU_MIGRATION_MULTIFD_H
 
 #include "exec/target_page.h"
+#include "migration/misc.h"
 #include "ram.h"
 
 typedef struct MultiFDRecvData MultiFDRecvData;
@@ -139,8 +140,11 @@ struct MultiFDRecvData {
 typedef struct {
     char *idstr;
     uint32_t instance_id;
-    char *buf;
+    struct iovec iov[2];
+    unsigned niov;
     size_t buf_len;
+    MultiFDDeviceStateDone done;
+    void *opaque;
 } MultiFDDeviceState_t;
 
 typedef enum {
@@ -387,6 +391,7 @@ void multifd_recv_zero_page_process(MultiFDRecvParams *p);
 
 void multifd_channel_connect(MultiFDSendParams *p, QIOChannel *ioc);
 bool multifd_send(MultiFDSendData **send_data);
+bool multifd_send_should_exit(void);
 MultiFDSendData *multifd_send_data_alloc(void);
 void multifd_send_data_clear(MultiFDSendData *data);
 void multifd_send_data_free(MultiFDSendData *data);
@@ -412,9 +417,12 @@ void multifd_ram_fill_packet(MultiFDSendParams *p);
 int multifd_ram_unfill_packet(MultiFDRecvParams *p, Error **errp);
 
 void multifd_send_data_clear_device_state(MultiFDDeviceState_t *device_state);
+void multifd_device_state_send_complete(MultiFDDeviceState_t *device_state,
+                                       int status);
 
 void multifd_device_state_send_setup(void);
 void multifd_device_state_send_cleanup(void);
+void multifd_device_state_send_wake(void);
 
 void multifd_device_state_send_prepare(MultiFDSendParams *p);
 

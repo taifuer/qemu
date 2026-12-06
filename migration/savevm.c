@@ -3257,6 +3257,53 @@ bool qemu_loadvm_load_state_buffer(const char *idstr, uint32_t instance_id,
     return se->ops->load_state_buffer(se->opaque, buf, len, errp);
 }
 
+bool qemu_loadvm_load_state_buffer_channel(const char *idstr,
+                                         uint32_t instance_id,
+                                         QIOChannel *ioc, size_t len,
+                                         Error **errp)
+{
+    SaveStateEntry *se = find_se(idstr, instance_id);
+    g_autofree char *buf = NULL;
+
+    if (!se || !se->ops) {
+        error_setg(errp, "Unknown load state buffer device %s / %u",
+                   idstr, instance_id);
+        return false;
+    }
+    if (se->ops->load_state_buffer_channel) {
+        return se->ops->load_state_buffer_channel(se->opaque, ioc, len, errp);
+    }
+    if (!se->ops->load_state_buffer) {
+        error_setg(errp, "Device %s / %u has no load state buffer operation",
+                   idstr, instance_id);
+        return false;
+    }
+    buf = g_malloc(len);
+    if (qio_channel_read_all(ioc, buf, len, errp)) {
+        return false;
+    }
+    return se->ops->load_state_buffer(se->opaque, buf, len, errp);
+}
+
+void qemu_loadvm_abort_state_buffers(void)
+{
+    SaveStateEntry *se;
+    bool locked = bql_locked();
+
+    /* Device receive locks can precede BQL in their lock order. */
+    if (locked) {
+        bql_unlock();
+    }
+    QTAILQ_FOREACH(se, &savevm_state.handlers, entry) {
+        if (se->ops && se->ops->load_state_buffer_abort) {
+            se->ops->load_state_buffer_abort(se->opaque);
+        }
+    }
+    if (locked) {
+        bql_lock();
+    }
+}
+
 bool save_snapshot(const char *name, bool overwrite, const char *vmstate,
                   bool has_devices, strList *devices, Error **errp)
 {
