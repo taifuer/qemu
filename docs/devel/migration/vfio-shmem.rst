@@ -1,21 +1,57 @@
 .. SPDX-License-Identifier: GPL-2.0-or-later
 
-Experimental AMD shared migration buffers
-========================================
+VFIO shared-buffer migration
+============================
 
-This fork supports the version 1 private AMD GIM shared-buffer ABI and its
-optional multi-lease extension, defined in ``hw/vfio/gim-mig-shmem.h``. The driver
-owns host RAM used for device migration. QEMU maps a separate buffer fd and
-borrows contiguous ranges instead of copying payloads through the migration
-data fd. Both the main migration channel and VFIO device-state multifd can use
-these mappings. The VFIO device state machine and the opaque device byte stream
-remain unchanged.
+The AMD GIM driver owns host RAM used for device migration. QEMU maps that RAM
+through a separate buffer fd and borrows ranges instead of transferring payload
+through migration-data-fd ``read()`` and ``write()``. The experimental version 1
+private ABI and optional multi-lease extension are defined in
+``hw/vfio/gim-mig-shmem.h``; they are separate from the upstream VFIO UAPI.
+
+Migration paths and phases
+--------------------------
+
+The pre-copy algorithm includes a running-guest iterative phase and a final
+stopped-guest phase. ``STOP_COPY`` below is the VFIO device state used in that
+final phase. The three data paths have different scopes:
+
+.. list-table:: Data paths within pre-copy migration
+   :header-rows: 1
+   :widths: 24 25 25 26
+
+   * - Path
+     - Data
+     - Iterative phase
+     - Final phase
+   * - VFIO main channel
+     - Opaque device state
+     - Used when the device supports pre-copy
+     - Used when device-state multifd is disabled
+   * - VFIO device-state multifd
+     - Opaque device state and device configuration
+     - Device state continues on the main channel
+     - Parallel transfer in ``STOP_COPY``
+   * - RAM multifd
+     - Guest system RAM
+     - Parallel RAM transfer
+     - Parallel remaining-RAM transfer
+
+Shared mappings and leases form the driver/QEMU foundation. QEMU's async
+main-channel send, directed receive and borrowed multifd payloads use it to
+avoid staging copies. :doc:`vfio-shmem-cleanup` covers the accompanying buffer
+ownership and allocation optimizations, including a multifd receive-copy
+reduction that also applies with sharing disabled. :doc:`multifd-iov` describes
+the independent RAM descriptor optimization. The `optimization overview`_
+shows these relationships and data paths.
+
+.. _optimization overview: https://github.com/taifuer/qemu/blob/feature/vfio-migration-shmem/docs/devel/migration/optimization-overview.md
 
 Configuration
 -------------
 
-The ``vfio-pci`` property ``x-migration-shared-buffer`` accepts ``off``, ``auto``
-and ``on``. Its default is ``off``.
+The ``vfio-pci`` property ``x-migration-shared-buffer`` accepts ``off``,
+``auto`` and ``on``. Its default is ``off``.
 
 * ``off`` retains the existing read/write transport.
 * ``auto`` probes a newly created migration data fd before consuming any bytes.
@@ -46,16 +82,36 @@ provided their device-state multifd settings agree. The compatibility behavior
 for older multifd senders is described below. Both drivers still need ordinary
 VFIO migration support for compatible GPUs and device configurations.
 
-Ownership and failure handling
+Shared-buffer ABI and lifetime
 ------------------------------
 
-The data fd owns the transfer session. QUERY discovers the ABI version,
-direction, generation, buffer size and maximum transfer. QUERY_MULTI adds the
-maximum outstanding lease count when multi-lease mode is selected. GET_BUFFER
-exports a close-on-exec fd. QEMU maps it read-only on the source and read/write
-on the destination, then activates the selected mode with SET_MODE. Failure
-after successful capability discovery aborts setup instead of switching
-transports in an uncertain session state.
+All private ioctls operate on the vendor migration data fd, rather than the
+VFIO device fd. The two repositories keep their ABI headers byte-identical.
+
+.. list-table:: Shared-buffer operations
+   :header-rows: 1
+
+   * - Operation
+     - Contract
+   * - ``QUERY`` / ``QUERY_MULTI``
+     - Discover version, signature, direction, generation, mapped size,
+       maximum transfer and optional multi-lease limit.
+   * - ``GET_BUFFER`` / ``SET_MODE``
+     - Export the buffer fd and activate single-lease or multi-lease shared
+       mode before consuming stream bytes.
+   * - ``PEEK`` / ``RESERVE``
+     - Borrow one contiguous source/read or destination/write span, bounded
+       by the requested maximum length.
+   * - ``RELEASE`` / ``COMMIT``
+     - Echo the generation, token, offset and whole span length. Partial
+       acknowledgement is unsupported.
+
+The data fd owns the transfer session. GET_BUFFER exports a close-on-exec fd;
+QEMU maps it read-only on the source and read/write on the destination, then
+activates the negotiated mode. Generation/token checks identify the session and
+range. A full multi-lease queue returns EAGAIN. Failure after successful
+capability discovery aborts setup instead of switching transports after partial
+initialization.
 
 If negotiation fails after the device state ioctl creates a data fd, QEMU
 closes that session and restores the requested recovery state. A failed recovery
@@ -67,21 +123,31 @@ session aborted before dropping its reference; later callbacks cannot issue
 RELEASE or COMMIT on a closed or reused caller fd. The last reference closes
 the retained data fd and releases the mapping and buffer fd.
 
-Main-channel transport
+Main-channel VFIO data
 ----------------------
 
+This path carries iterative device pre-copy and, when device-state multifd is
+disabled, final device data. The source data fd and shared session can span
+both phases; reaching temporary pre-copy exhaustion does not close them.
+
 The main-channel path uses one range at a time. PEEK borrows a source range
-after the driver's GPU DMA completes. QEMU writes the existing frame header,
-queues the mapped payload with ``qemu_put_buffer_async(..., false)``, and flushes
-the stream before RELEASE. This removes payload staging copies; it does not
-enable socket zero-copy.
+that the driver has published; GPU payload in that range is available only
+after its DMA completes. QEMU writes the existing frame header,
+queues the mapped payload with ``qemu_put_buffer_async(..., false)``, and
+flushes the stream before RELEASE. This sequence is specific to the shared
+source path. Legacy source reads use their reusable buffer and
+``qemu_put_buffer()``.
 
 On the destination, RESERVE supplies a contiguous writable range.
 ``qemu_file_read_into()`` consumes any already buffered prefix and receives the
 rest directly through QIOChannel, including its TLS implementation. COMMIT is
 issued only after the whole reserved range has arrived. A migration frame can
 span multiple reservations, including a ring wrap. The driver retains the
-committed bytes until parsing and GPU restore have completed.
+committed bytes until parsing and GPU restore have completed. The legacy
+destination uses ``qemu_file_get_to_fd()``, which writes directly from the
+QEMUFile buffer to the data fd. Its QEMU code has no additional payload staging
+memcpy; sharing removes the data-fd transfer and directs new QIO reads into the
+mapped ring. TLS and socket handling retain their existing buffer semantics.
 
 An interrupted or failed payload transfer leaves its range unacknowledged.
 Cleanup never releases partially transmitted data or commits partially received
@@ -95,14 +161,18 @@ The source releases BQL during a blocking driver wait and during the complete
 header/async/flush sequence, allowing QMP cancellation to shut down the stream.
 It reacquires BQL and rechecks the stream error before acknowledging the range.
 ENOMSG represents temporary pre-copy exhaustion; final EOF is valid only in
-stop-copy. The same source session spans both phases.
+stop-copy, after outstanding leases have completed.
 
 The ``vfio_migration_shmem_setup``, ``vfio_migration_shmem_reuse`` and
 ``vfio_migration_shmem_recover`` trace events identify initial negotiation,
 saving-state transitions that retain the same session, and setup rollback.
 
-Multifd transport
-----------------
+VFIO device-state multifd
+-------------------------
+
+The VFIO multifd save worker starts in the final stopped-guest phase and moves
+the device into ``STOP_COPY``. Iterative device pre-copy remains on the main
+channel even when the session has already negotiated multi-lease shared mode.
 
 Source ownership and scheduling
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -111,8 +181,8 @@ Each VFIO save worker acquires spans in device-stream order. A queued packet
 contains two borrowed iovecs: the existing 12-byte VFIO packet header and the
 mapped payload. ``multifd_queue_device_state_iov()`` copies only the iovec
 descriptors and device identifier. The outer multifd header and packet lengths
-retain their existing format. Small device configuration packets retain the
-buffered path.
+retain their existing format. Device configuration packets retain the buffered
+path.
 
 Successful queue admission transfers the borrowed references to multifd. The
 completion callback runs exactly once after ``qio_channel_writev_full_all()``
@@ -138,10 +208,11 @@ Destination ordering and compatibility
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 New shared senders set ``VFIO_DEVICE_STATE_ORDERED_ADMISSION`` (bit 1) in the
-existing VFIO packet flags on every data and configuration packet. QEMU v11.1.4
-receivers ignore this additional flag and continue using their existing buffered
-path. A new receiver checks that the flag is consistent throughout a device's
-stop-copy stream.
+existing VFIO packet flags on every data and configuration packet. Unmodified
+QEMU v11.1.4 receivers ignore this flag and use their existing buffered path.
+A new receiver checks that the flag is consistent throughout a device's
+stop-copy stream. Unknown flags, duplicate indices, zero-length data packets
+and inconsistent final CONFIG boundaries are rejected.
 
 For marked data packets, a destination with a shared multi-lease backend admits
 RESERVE requests in packet-index order and reads payloads directly into mapped
@@ -165,6 +236,12 @@ correctness with older senders and retains a payload copy on the destination.
 The configuration packet is always received completely before waiting for its
 normal configuration-load gates.
 
+Buffered payloads are read directly into the VFIO reorder entry's owned buffer.
+That avoids the former generic receive-buffer-to-VFIO-buffer copy even for an
+unmarked source or a destination with sharing disabled; see
+:doc:`vfio-shmem-cleanup`. Legacy source submission still makes its admitted
+payload copy. These behaviors are independent of direct shared-ring reception.
+
 The ordered flag also declares a synchronization guarantee. The sender holds
 the global multifd dispatch mutex while posting a SYNC barrier and waiting for
 all channel acknowledgements. This makes each barrier a consistent cut across
@@ -173,8 +250,8 @@ a later device job could otherwise pass one channel's pending SYNC while an
 earlier packet is blocked behind another channel's SYNC. Direct receivers use
 index waits only for senders declaring this guarantee.
 
-Cancellation and cleanup
-~~~~~~~~~~~~~~~~~~~~~~~~
+Correctness and cancellation
+----------------------------
 
 An abort shuts down established multifd channels and wakes dispatch and device
 waiters before waiting for workers to finish. Sender threads complete abandoned
@@ -187,20 +264,13 @@ references keep mappings alive during these steps.
 The device-worker join releases BQL while waiting so QMP cancellation can run.
 Receive cleanup also releases BQL across termination and receive-thread joins:
 a receiver may be waiting for a device-load lock whose owner needs BQL.
-The generic RAM send and SYNC call sites retain their original locking rules:
-some run while holding the RAM bitmap mutex, so this change does not release
-and reacquire BQL inside those calls. Cancellation responsiveness while an
-unrelated RAM completion holds those existing locks remains subject to the
-original RAM migration behavior.
+Generic RAM send and SYNC call sites retain their original BQL/bitmap locking
+rules. Some run while holding the RAM bitmap mutex, and BQL is retained inside
+those generic operations. Cancellation during a blocked final RAM drain remains
+subject to that existing RAM migration behavior.
 
-The paused-peer smoke test enables ``pause-before-switchover`` on its cancel
-attempt and records that cancellation starts in ``active`` or
-``pre-switchover``. It disables the capability before retrying. This fixes the
-phase exercised by that test; final RAM-drain cancellation remains a separate
-locking concern.
-
-Session statistics
-------------------
+Observability
+-------------
 
 The backend records payload bytes, lease occupancy, driver retries and actual
 waits per device, direction and session generation. Counters use the existing
@@ -226,15 +296,19 @@ more process logs to JSON or CSV with:
        /tmp/vfio-source.log /tmp/vfio-target.log \
        --format csv --output /tmp/vfio-summary.csv
 
-``shared_bytes`` counts payload completed through the shared path;
-``compat_bytes`` counts successfully committed legacy replay payload.
+``shared_bytes`` counts successfully released or committed payload outside
+compatibility replay; ``compat_bytes`` counts successfully committed legacy
+replay payload.
 ``copied_bytes`` counts the replay memcpy even when its subsequent COMMIT fails.
-These counters exclude packet headers and device configuration. A shared path
-can still copy a QEMUFile prefetched prefix or use TLS internal buffers.
+These counters exclude QEMU packet headers and device configuration. A shared
+path can still copy a QEMUFile prefetched prefix or use TLS internal buffers.
+A successful COMMIT submits a complete span; contiguous-prefix publication and
+GPU restore can follow later. These are backend path counters, rather than a
+count of every copy in QEMU or the network.
 
 Lease statistics distinguish successful, abandoned and failed completions and
-record peak occupancy. Driver EAGAIN, the QEMU lease limit and temporary pre-copy
-exhaustion have separate counters. Poll statistics distinguish timeouts,
+record peak occupancy. Driver EAGAIN, the QEMU lease limit and temporary
+pre-copy exhaustion have separate counters. Poll statistics distinguish timeouts,
 interruptions, errors and cancellation. Condition waits are classified as
 send-window, send-drain, recv-ready, recv-window or recv-order.
 
@@ -245,120 +319,98 @@ records were collected; use QMP migration status to determine the VM outcome.
 Abrupt process death can leave partial statistics, reported explicitly by the
 parser. ``--require-complete`` rejects such input.
 
-Validation
-----------
+Validation and reproduction
+---------------------------
 
-``tests/unit/test-vfio-migration-shmem`` tests the production backend with real
-memfd mappings and a small injected ioctl provider. It covers map permissions,
-ring wraps, whole-range acknowledgement, abort cleanup, unsupported probing,
-invalid generations and ranges, mapping failures, and temporary/final empty
-states. ``tests/unit/test-qemu-file`` exercises direct reception and stream
-boundary preservation.
+Validation is separated by the production layers exercised. The recorded
+v11.1.4-based software baseline passed the full x86_64 build with ``-Werror``,
+122 C cases and seven Python report-parser cases:
 
-``tests/unit/test-multifd-device-state`` exercises production device submission,
-packet construction and completion with a small dispatch provider and actual
-QIOChannel short writes. It checks borrowed payload addresses, partial failure,
-rejected ownership, teardown, early completion, legacy copies and cancellation
-of concurrent submitters. The receive helper tests exercise bounded rings,
-ordered admission, overlapping final spans, compatibility replay, aborts and
-configuration boundaries arriving before or after invalid waiting packets.
-The SYNC progress models distinguish an inconsistent barrier schedule from
-consistent dispatch cuts; they complement execution tests of the real channels.
-
-The software test run on the QEMU v11.1.4 base passed all 122 C cases:
-
-.. list-table:: Software regression results
+.. list-table:: Focused regression coverage
    :header-rows: 1
+   :widths: 37 9 54
 
-   * - Test
-     - Passed cases
-   * - Shared-buffer backend
+   * - Test program
+     - Cases
+     - Production behavior exercised
+   * - ``test-vfio-migration-shmem``
      - 24
-   * - Multifd device-state sender
+     - ABI probing, map permissions, generations/ranges, whole-span completion,
+       lease lifetime, wraps, aborts and temporary/final empty states
+   * - ``test-multifd-device-state``
      - 8
-   * - RAM multifd iovec coalescing
+     - Borrowed submission, packet and ID construction, short writes,
+       completion/rejection ownership, legacy copies and concurrent cancellation
+   * - ``test-multifd-iov``
      - 13
-   * - Multifd receiver and progress models
+     - RAM descriptor construction, unchanged payload order, headers, partial
+       vector consumption and short-read/EOF boundaries
+   * - ``test-vfio-multifd-recv``
      - 24
-   * - Shared transport integration simulation
+     - Ordered multi-span admission, window bounds, parallel final spans,
+       legacy replay, cancellation and early/late CONFIG boundaries
+   * - ``test-vfio-migration-shmem-integration``
      - 8
-   * - QEMUFile
+     - Shared backend, device submission and ordered receive over real QIO
+       sockets with a simulated driver and channel dispatcher
+   * - ``test-qemu-file``
      - 20
-   * - Existing VMState tests
+     - Directed receive, buffered prefixes, descriptors and stream boundaries
+   * - ``test-vmstate``
      - 25
+     - Existing VMState serialization regression coverage
 
-Seven Python report tests also passed, covering interleaved sessions, exact
-64-bit counters, CSV units, incomplete records and malformed input.
+The receiver suite also checks the inconsistent-SYNC counterexample and 17,920
+consistent-cut schedules. Those finite progress models complement execution
+of the transport; they do not execute the global dispatch state machine.
+Report-parser cases cover interleaved sessions, exact 64-bit counters, CSV
+units, incomplete records and malformed input.
 
-The allocation and receive-path cleanup is described in
-:doc:`vfio-shmem-cleanup`. The independent RAM network optimization is described
-in :doc:`multifd-iov`. Both documents record the implementation contracts and
-focused regression coverage.
-
-The receiver progress models include the older inconsistent-SYNC counterexample
-and 17,920 consistent-cut schedules. A full ``qemu-system-x86_64`` build with
-``-Werror`` also completed successfully.
-
-The main-channel ``file:`` check restored a 2 MiB source RAM pattern
-byte-for-byte into a destination whose corresponding RAM was initially zero.
-The source reached ``completed`` and the destination retained the source's
-stopped ``prelaunch`` state.
-
-The existing migration qtest suite could not run in that environment because
-creating an AF_UNIX stream listener returned EPERM. The file-transport check
-used a stopped source and QMP over stdio. It exercises the actual VM migration
-stream and RAM restoration. A separate AF_INET loopback check, described below,
-exercises real multifd with a running guest and QMP over stdio. GPU DMA, firmware
-recovery and GPU live-migration performance remain hardware validation items.
-
-Shared transport integration simulation
+Userspace shared-transport integration
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-``tests/unit/test-vfio-migration-shmem-integration`` links the production shared
-backend, device-state submission/packet/completion code and ordered receiver
-helper. An independent ioctl provider uses real memfd pages with separate
-driver and userspace mappings, absolute byte counters and a GLib lease queue.
-It substitutes the GPU/driver and multifd channel scheduler. QIOChannel sends
-and receives real socket data in writes of at most 113 bytes and reads of at
-most 97 bytes.
+The integration test's independent ioctl provider uses real memfd pages with
+separate driver/userspace mappings, absolute byte counters and a GLib lease
+queue. Real socket QIO writes are limited to 113 bytes and reads to 97 bytes.
+Two/four-channel cases force out-of-order completion, ring wraps and multi-span
+receive; they inject transient retries, legacy replay, cancellation, partial
+write failure and rejected submission, followed by fresh-session retries.
 
-Eight cases cover two/four channels, deterministic out-of-order completion,
-ring wrap and multi-span receive, transient retry, legacy replay, cancellation,
-partial-write failure, submission rejection and successful fresh-session retry.
-They verify borrowed source addresses, mapped destination addresses, bounded
-outstanding ranges, retained mappings until late completion, exact payload
-bytes and SHA-256. Deadlines bound all thread progress checks.
+Checks cover borrowed/mapped addresses, bounded outstanding ranges, mappings
+retained through late completion, exact payload bytes and SHA-256. Deadlines
+bound thread progress. The production shared backend, submission and receive
+helper run together; the channel scheduler and driver are test providers.
+Global multifd SYNC and VMState use the VM tests below. Kernel session/kref
+lifetime, DMA and WC memory behavior require the hardware tests.
 
-This executes the userspace components together. Global multifd SYNC, VMState,
-kernel session/kref lifetime, GPU DMA and WC memory behavior have separate
-execution or hardware checks. Set ``QEMU_VFIO_TEST_TRACE`` to an absolute log
-path to capture actual production session events from this test; this option
-requires the log trace backend.
+Set ``QEMU_VFIO_TEST_TRACE`` to an absolute log path to capture the integration
+test's production session events. This requires the log trace backend and can
+be combined with the report commands in the observability section.
 
-Multifd execution matrix
-~~~~~~~~~~~~~~~~~~~~~~~
+Full VM transport coverage
+~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-``tests/migration-shmem-smoke.py`` passed five TCG configurations: one TCP
-multifd channel, four channels, four channels with TLS PSK, four channels with
-zlib, and four channels with TLS PSK plus zstd. A small x86 BIOS continuously
-increments a RAM counter while a
-deterministic 16 MiB RAM region is migrated. The test checks byte-for-byte
-equality and SHA-256 after migration and confirms that the destination counter
-continues advancing.
+``tests/migration-shmem-smoke.py`` runs a small x86 BIOS that continuously
+increments a RAM counter while a deterministic 16 MiB region is migrated.
+Each successful transfer checks byte equality, SHA-256 and a destination
+counter that continues advancing. The tested matrix is TCP with one or four
+channels, four channels with TLS PSK, four with zlib, and four with TLS PSK
+plus zstd.
 
-The cancellation case suspends the destination process while migration is
-active, cancels at the source, and verifies that the source guest remains
-active. It then migrates that same source process to a new destination and
-repeats the payload and running-counter checks. A second failure case kills the
-destination during migration, checks source recovery, then migrates the same
-source process successfully again. Five outcomes per configuration produced
-25 passing outcomes, including 15 complete 16 MiB payload comparisons.
+Each profile covers normal completion, paused-peer cancellation and retry,
+and peer disconnect and retry from the same source process. These produced
+25 passing outcomes and 15 complete payload comparisons in the recorded
+baseline. The cancellation attempt enables ``pause-before-switchover``, checks
+that cancellation starts in ``active`` or ``pre-switchover``, and disables the
+capability before retrying. Final RAM-drain cancellation under the existing
+BQL/bitmap locking rules is outside that specific test's scope.
 
-This exercises the common multifd transport, synchronization, cancellation and
-repeated-migration paths. The guest has no VFIO device. Compression cases cover
-RAM multifd; VFIO device-state multifd still requires compression ``none``.
+These VMs contain no VFIO device. They exercise actual RAM migration and the
+common multifd transport, SYNC and recovery paths. Compression profiles test
+RAM; VFIO device-state multifd requires compression ``none``. The independent
+stopped-VM file check below covers the main VM stream and RAM restoration.
 
-Run the regression against the built binary with:
+Run a smoke profile with:
 
 .. code-block:: shell
 
@@ -366,29 +418,13 @@ Run the regression against the built binary with:
        --qemu build/qemu-system-x86_64 \
        --work-dir /tmp/qemu-multifd-smoke
 
-The script enables the ``multifd`` capability and defaults to two channels.
-Use ``--channels 4``, ``--tls`` and ``--compression none|zlib|zstd`` to select
-the matrix variants. TLS credentials are generated locally for each test run.
-``send-switchover-start`` retains its normal default of ``true``. It creates
-its own BIOS and independent source/destination RAM backing files, and closes
-all QEMU processes when each case finishes.
+The script defaults to two channels; select ``--channels 4``, ``--tls`` and
+``--compression none|zlib|zstd`` as required. It creates its BIOS, local TLS
+credentials and distinct RAM backing files, uses QMP over stdio, retains the
+normal ``send-switchover-start=true`` setting, and closes all QEMU processes.
 
-Fork software acceptance
-~~~~~~~~~~~~~~~~~~~~~~~~
-
-The fork's ``.github/workflows/vfio-shmem.yml`` runs only when the repository is
-``taifuer/qemu``. It uses a read-only token and checks out the companion ABI from
-a fixed commit of ``taifuer/MxGPU-Virtualization``. It does not write to either
-repository. The inherited mirror workflow that automatically closed pull
-requests is removed from this branch.
-
-The workflow compiles with ``-Werror``, checks 32/64-bit ABI layout and byte
-identity, runs the seven C test programs, the report parser tests and real trace
-report conversion, and executes the five TCG configurations. Seven existing
-migration qtests additionally cover URI/channel addressing, cancellation, zlib,
-zstd and matching/mismatched TLS PSK. The runner requests the full qtest registry
-and rejects empty or entirely skipped test selections. Logs and JSON/CSV results
-are retained for 14 days; RAM files and TLS credentials are excluded.
+Automated acceptance
+~~~~~~~~~~~~~~~~~~~~
 
 After configuring with GnuTLS, zstd and the log trace backend, run:
 
@@ -399,9 +435,23 @@ After configuring with GnuTLS, zstd and the log trace backend, run:
    python3 scripts/ci/run-vfio-shmem-tests.py \
        --build-dir build --output-dir build/vfio-shmem-results --qtest
 
-Omit ``--qtest`` where AF_UNIX listeners are unavailable. All other checks use
-socket pairs, AF_INET or stdio and were executed locally. The hosted workflow
-provides the AF_UNIX environment needed by the existing qtest framework.
+The ABI checker validates 32/64-bit layout and header identity. The acceptance
+runner executes the seven C test programs, parser tests, complete production
+trace conversion and the five TCG profiles. Seven existing migration qtests
+cover URI/channel addressing, cancellation, zlib, zstd and matching/mismatched
+TLS PSK. It requests the full qtest registry and rejects empty or entirely
+skipped selections.
+
+The fork workflow ``.github/workflows/vfio-shmem.yml`` runs only in
+``taifuer/qemu``, uses a read-only token and checks the companion ABI at a fixed
+``taifuer/MxGPU-Virtualization`` commit. It writes to neither repository. Logs
+and JSON/CSV artifacts are retained for 14 days; RAM files and TLS credentials
+are excluded. This branch also removes the inherited mirror workflow that
+automatically closed pull requests.
+
+Existing migration qtests need AF_UNIX listeners. Where those return EPERM,
+omit ``--qtest``; the remaining checks use socket pairs, AF_INET or stdio.
+The hosted workflow supplies the AF_UNIX environment for the qtest selections.
 
 Main-channel file check
 ~~~~~~~~~~~~~~~~~~~~~~~
@@ -426,9 +476,9 @@ The file-transport check can be reproduced with the following QMP sequence:
       {"execute":"qmp_capabilities"}
       {"execute":"pmemsave","arguments":{"val":2097152,"size":2097152,"filename":"/tmp/source-before.bin"}}
 
-   Before migration, verify the corresponding destination range is zero by
-   reading 2 MiB at offset 2 MiB in its shared RAM backing file. QMP intentionally
-   rejects guest-memory access while the destination is in ``inmigrate``.
+   Before migration, verify the destination range is zero by reading 2 MiB at
+   offset 2 MiB in its shared RAM backing file. QMP rejects guest-memory access
+   while the destination is in ``inmigrate``.
 
 3. Start the source migration and poll ``query-migrate`` until its status is
    ``completed`` before starting the destination load:
@@ -447,12 +497,18 @@ The file-transport check can be reproduced with the following QMP sequence:
       {"execute":"query-status"}
       {"execute":"pmemsave","arguments":{"val":2097152,"size":2097152,"filename":"/tmp/target-after.bin"}}
 
-   Compare ``source-before.bin`` and ``target-after.bin`` byte-for-byte, then
-   issue ``quit`` on both QMP connections and reap both QEMU processes.
+   The destination retains the stopped source's ``prelaunch`` state. Compare
+   ``source-before.bin`` and ``target-after.bin`` byte-for-byte, then issue
+   ``quit`` on both QMP connections and reap both QEMU processes.
+
+Hardware acceptance and performance
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 Hardware validation requires matching AMD GIM patches, supported GPUs and the
 kernel/firmware environment needed by the original driver. Compare the original
 transport, source-only sharing, destination-only sharing and both ends; test
-pre-copy, stop-copy, cancellation and repeated migration before measuring CPU
-time, payload throughput and downtime. The software tests do not exercise GPU
-DMA, firmware recovery or physical-device removal.
+iterative pre-copy and final stop-copy through the supported main/multifd
+combinations, cancellation and repeated migration before measuring CPU time,
+payload throughput and downtime. Include GPU DMA/cache coherency, firmware
+recovery, reset and physical-device removal. Keep these results separate from
+the userspace simulations and RAM-only VM transport checks.

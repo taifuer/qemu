@@ -3,6 +3,10 @@ Migration features
 
 Migration has plenty of features to support different use cases.
 
+This fork's `migration optimization overview
+<https://github.com/taifuer/qemu/blob/feature/vfio-migration-shmem/docs/devel/migration/optimization-overview.md>`_
+compares the original and current VFIO and RAM paths with Mermaid diagrams.
+
 .. toctree::
    :maxdepth: 2
 
