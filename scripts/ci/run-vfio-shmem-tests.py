@@ -15,6 +15,7 @@ import time
 UNIT_TESTS = [
     "test-vfio-migration-shmem",
     "test-multifd-device-state",
+    "test-multifd-iov",
     "test-vfio-multifd-recv",
     "test-vfio-migration-shmem-integration",
     "test-qemu-file",

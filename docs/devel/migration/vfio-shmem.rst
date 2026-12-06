@@ -193,6 +193,12 @@ and reacquire BQL inside those calls. Cancellation responsiveness while an
 unrelated RAM completion holds those existing locks remains subject to the
 original RAM migration behavior.
 
+The paused-peer smoke test enables ``pause-before-switchover`` on its cancel
+attempt and records that cancellation starts in ``active`` or
+``pre-switchover``. It disables the capability before retrying. This fixes the
+phase exercised by that test; final RAM-drain cancellation remains a separate
+locking concern.
+
 Session statistics
 ------------------
 
@@ -259,7 +265,7 @@ configuration boundaries arriving before or after invalid waiting packets.
 The SYNC progress models distinguish an inconsistent barrier schedule from
 consistent dispatch cuts; they complement execution tests of the real channels.
 
-The software test run on the QEMU v11.1.4 base passed all 105 C cases:
+The software test run on the QEMU v11.1.4 base passed all 122 C cases:
 
 .. list-table:: Software regression results
    :header-rows: 1
@@ -269,9 +275,11 @@ The software test run on the QEMU v11.1.4 base passed all 105 C cases:
    * - Shared-buffer backend
      - 24
    * - Multifd device-state sender
-     - 7
+     - 8
+   * - RAM multifd iovec coalescing
+     - 13
    * - Multifd receiver and progress models
-     - 21
+     - 24
    * - Shared transport integration simulation
      - 8
    * - QEMUFile
@@ -281,6 +289,11 @@ The software test run on the QEMU v11.1.4 base passed all 105 C cases:
 
 Seven Python report tests also passed, covering interleaved sessions, exact
 64-bit counters, CSV units, incomplete records and malformed input.
+
+The allocation and receive-path cleanup is described in
+:doc:`vfio-shmem-cleanup`. The independent RAM network optimization is described
+in :doc:`multifd-iov`. Both documents record the implementation contracts and
+focused regression coverage.
 
 The receiver progress models include the older inconsistent-SYNC counterexample
 and 17,920 consistent-cut schedules. A full ``qemu-system-x86_64`` build with
@@ -370,7 +383,7 @@ repository. The inherited mirror workflow that automatically closed pull
 requests is removed from this branch.
 
 The workflow compiles with ``-Werror``, checks 32/64-bit ABI layout and byte
-identity, runs the six C test programs, the report parser tests and real trace
+identity, runs the seven C test programs, the report parser tests and real trace
 report conversion, and executes the five TCG configurations. Seven existing
 migration qtests additionally cover URI/channel addressing, cancellation, zlib,
 zstd and matching/mismatched TLS PSK. The runner requests the full qtest registry

@@ -8,6 +8,7 @@ Migration has plenty of features to support different use cases.
 
    postcopy
    dirty-limit
+   multifd-iov
    vfio
    vfio-shmem
    vfio-shmem-cleanup

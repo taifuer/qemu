@@ -17,6 +17,7 @@
 #include "migration-stats.h"
 #include "multifd.h"
 #include "multifd-colo.h"
+#include "multifd-iov.h"
 #include "options.h"
 #include "migration.h"
 #include "qapi/error.h"
@@ -99,10 +100,18 @@ static void multifd_send_prepare_iovs(MultiFDSendParams *p)
     MultiFDPages_t *pages = &p->data->u.ram;
     uint32_t page_size = multifd_ram_page_size();
 
-    for (int i = 0; i < pages->normal_num; i++) {
-        p->iov[p->iovs_num].iov_base = pages->block->host + pages->offset[i];
-        p->iov[p->iovs_num].iov_len = page_size;
-        p->iovs_num++;
+    if (migrate_mapped_ram()) {
+        for (int i = 0; i < pages->normal_num; i++) {
+            p->iov[p->iovs_num].iov_base = pages->block->host +
+                                         pages->offset[i];
+            p->iov[p->iovs_num].iov_len = page_size;
+            p->iovs_num++;
+        }
+    } else {
+        /* Keep the packet header separate from the coalesced RAM payload. */
+        p->iovs_num += multifd_ram_iov(p->iov + p->iovs_num,
+                                      pages->block->host, pages->offset,
+                                      pages->normal_num, page_size);
     }
 
     p->next_packet_size = pages->normal_num * page_size;
@@ -164,6 +173,7 @@ static void multifd_nocomp_recv_cleanup(MultiFDRecvParams *p)
 static int multifd_nocomp_recv(MultiFDRecvParams *p, Error **errp)
 {
     uint32_t flags;
+    uint32_t niov;
 
     if (migrate_mapped_ram()) {
         return multifd_file_recv_data(p, errp);
@@ -184,11 +194,11 @@ static int multifd_nocomp_recv(MultiFDRecvParams *p, Error **errp)
     }
 
     for (int i = 0; i < p->normal_num; i++) {
-        p->iov[i].iov_base = p->host + p->normal[i];
-        p->iov[i].iov_len = multifd_ram_page_size();
         ramblock_recv_bitmap_set_offset(p->block, p->normal[i]);
     }
-    return qio_channel_readv_all(p->c, p->iov, p->normal_num, errp);
+    niov = multifd_ram_iov(p->iov, p->host, p->normal, p->normal_num,
+                          multifd_ram_page_size());
+    return qio_channel_readv_all(p->c, p->iov, niov, errp);
 }
 
 static void multifd_pages_reset(MultiFDPages_t *pages)

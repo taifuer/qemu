@@ -141,6 +141,7 @@ if have_system
     'test-smp-parse': [qom, meson.project_source_root() / 'hw/core/machine-smp.c'],
     'test-vmstate': [migration, io],
     'test-qemu-file': [migration, io],
+    'test-multifd-iov': [io],
     'test-multifd-device-state': [
       io, meson.project_source_root() / 'migration/multifd-device-state.c'
     ],
