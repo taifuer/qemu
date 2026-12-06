@@ -172,14 +172,17 @@ python3 tests/migration-shmem-smoke.py \
 以上是一次完整本地矩阵的观测值；取消及恢复时间包含状态轮询与计数器检查。
 7 个新场景均通过，每个产生进入阻塞、取消、重迁移三条结果记录。
 既有 122 个 C 用例、7 个报告解析测试、25 项 TCG 结果也通过。
-本地 qtest 创建 AF_UNIX socket 受到环境限制，7 个既有 migration qtest 由
-Fork 的 CI 执行；CI 同时执行新增矩阵并保存 trace。
+本地 qtest 创建 AF_UNIX socket 受到环境限制；生产修复提交 `244c87be4bfc`
+的 [Fork CI](https://github.com/taifuer/qemu/actions/runs/47663609411)
+已通过全部验收，包括 7 个既有 migration qtest、新增矩阵及 ABI 对照，并保存 trace。
 
-**动态覆盖：**本次 multifd trace 均为 `sync_wait_after_final_entry=false`，
-实际覆盖最终循环内的派发背压；主通道覆盖阻塞写出。
-per-round/per-section barrier、末尾独立 flush 和过期待执行的 dirty-sync
-timer 窗口通过源码锁序分析覆盖，尚未单独动态注入。
-`auto-converge` 用例验证能力开启时的取消与重试，不代表强制触发了过期回调。
+**动态覆盖：**本次验证了主通道与 multifd 在最终 RAM drain 遭遇背压时的
+取消、源虚机恢复及再次迁移。`sync_wait_after_final_entry=false` 表示未观察到
+位于 barrier 首个 `channels_ready` 等待之后的 trace，尚未区分派发等待与
+barrier 首个等待。最终扫描延续先前游标，剩余 RAM 总量也无法单独区分这两处。
+各 barrier 等待点、末尾独立 flush 和过期待执行的 dirty-sync timer 窗口已完成
+源码锁序分析，尚未分别定点注入。`auto-converge` 用例验证能力开启时的取消
+与重试；过期回调的精确窗口仍列为源码分析覆盖。
 
 实测原始记录、基线清理前 trace 和构建源码摘要见
 [验证记录](ram-final-drain-cancel-results.json)。

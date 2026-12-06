@@ -509,7 +509,7 @@
   "coverage": {
     "dynamic": [
       "main channel blocked write",
-      "multifd final RAM dispatch backpressure",
+      "multifd final RAM drain backpressure; dispatch versus initial barrier wait not distinguished",
       "cancelled state",
       "source guest counter resumes with peer frozen",
       "same source process retry and complete 48 MiB comparison"
@@ -520,5 +520,15 @@
       "overdue dirty-sync timer callback",
       "block-device activation and VFIO recovery"
     ]
+  },
+  "ci": {
+    "commit": "244c87be4bfc4af43d051054a221fbb5db1e1b80",
+    "run_url": "https://github.com/taifuer/qemu/actions/runs/47663609411",
+    "job_id": 146126488572,
+    "conclusion": "success",
+    "final_drain_profiles_passed": 7,
+    "existing_migration_qtests_passed": 7,
+    "abi_peer_compared": true,
+    "artifact_sha256": "10fdee5ab9b86774f3d31ff9c67585b324dd5f6ea453409d7810801f68e21117"
   }
 }
