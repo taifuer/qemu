@@ -162,6 +162,12 @@ if have_system
         meson.project_source_root() / 'hw/vfio/migration-multifd-recv.c',
         meson.project_source_root() / 'hw/vfio/migration-shmem.c'
       ],
+      'test-vfio-migration-shmem-integration': [
+        io,
+        meson.project_source_root() / 'migration/multifd-device-state.c',
+        meson.project_source_root() / 'hw/vfio/migration-multifd-recv.c',
+        meson.project_source_root() / 'hw/vfio/migration-shmem.c'
+      ],
     }
   endif
   if config_host_data.get('CONFIG_INOTIFY1')

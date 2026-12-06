@@ -18,6 +18,17 @@ struct VFIOMultifdRecv {
     bool aborted;
 };
 
+/* Called with r->lock held, and only when a condition really needs waiting. */
+static void vfio_multifd_recv_wait(VFIOMultifdRecv *r,
+                                 VFIOMigrationShmemWait kind)
+{
+    int64_t start = g_get_monotonic_time();
+
+    qemu_cond_wait(&r->cond, &r->lock);
+    vfio_migration_shmem_account_wait(r->shmem, kind,
+                                      (g_get_monotonic_time() - start) * 1000);
+}
+
 VFIOMultifdRecv *vfio_multifd_recv_new(void)
 {
     VFIOMultifdRecv *r = g_new0(VFIOMultifdRecv, 1);
@@ -63,7 +74,7 @@ bool vfio_multifd_recv_wait_ready(VFIOMultifdRecv *r, uint32_t idx,
     QEMU_LOCK_GUARD(&r->lock);
 
     while (!r->ready && !r->aborted && idx < r->final_idx) {
-        qemu_cond_wait(&r->cond, &r->lock);
+        vfio_multifd_recv_wait(r, VFIO_MIG_SHMEM_WAIT_RECV_READY);
     }
     if (r->aborted) {
         error_setg(errp, "VFIO multifd reception cancelled");
@@ -93,7 +104,7 @@ bool vfio_multifd_recv_wait_window(VFIOMultifdRecv *r, uint32_t idx,
     assert(r->window);
     while (!r->aborted && idx < r->final_idx &&
            idx >= (uint64_t)r->completed_idx + r->window) {
-        qemu_cond_wait(&r->cond, &r->lock);
+        vfio_multifd_recv_wait(r, VFIO_MIG_SHMEM_WAIT_RECV_WINDOW);
     }
     if (r->aborted) {
         error_setg(errp, "VFIO multifd reception cancelled");
@@ -180,7 +191,16 @@ static bool vfio_multifd_recv_transfer(VFIOMultifdRecv *r, uint32_t idx,
            (!r->ready ||
             (ordered && (idx > r->next_idx ||
                          idx >= (uint64_t)r->completed_idx + r->window)))) {
-        qemu_cond_wait(&r->cond, &r->lock);
+        VFIOMigrationShmemWait kind;
+
+        if (!r->ready) {
+            kind = VFIO_MIG_SHMEM_WAIT_RECV_READY;
+        } else if (idx >= (uint64_t)r->completed_idx + r->window) {
+            kind = VFIO_MIG_SHMEM_WAIT_RECV_WINDOW;
+        } else {
+            kind = VFIO_MIG_SHMEM_WAIT_RECV_ORDER;
+        }
+        vfio_multifd_recv_wait(r, kind);
     }
     if (r->aborted) {
         ret = -ECANCELED;
@@ -229,6 +249,7 @@ static bool vfio_multifd_recv_transfer(VFIOMultifdRecv *r, uint32_t idx,
             ret = qio_channel_read_all(ioc, (char *)target, size, errp);
         } else {
             memcpy(target, buffer, size);
+            vfio_migration_shmem_lease_mark_copied(lease);
             buffer += size;
             ret = 0;
         }

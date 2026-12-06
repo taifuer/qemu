@@ -163,6 +163,9 @@ static int vfio_migration_shmem_setup(VFIODevice *vbasedev, bool source,
                    vbasedev->name);
         return -EOPNOTSUPP;
     }
+    if (ret > 0) {
+        vfio_migration_shmem_set_name(migration->shmem, vbasedev->name);
+    }
     if (ret > 0 && !source &&
         vfio_migration_shmem_is_multi(migration->shmem)) {
         vfio_multifd_set_shared(vbasedev, migration->shmem);

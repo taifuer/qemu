@@ -2401,6 +2401,13 @@ F: docs/devel/vfio-mdpy.rst
 F: docs/devel/migration/vfio.rst
 F: docs/devel/migration/vfio-shmem.rst
 F: tests/unit/test-vfio-migration-shmem.c
+F: tests/unit/test-vfio-migration-shmem-integration.c
+F: tests/unit/vfio-shmem-test-driver.h
+F: tests/unit/test-vfio-multifd-recv.c
+F: tests/unit/test-vfio-shmem-report.py
+F: scripts/vfio-shmem-report.py
+F: scripts/ci/*vfio-shmem*
+F: .github/workflows/vfio-shmem.yml
 F: qapi/vfio.json
 F: migration/vfio-stub.c
 F: tests/functional/aarch64/test_device_passthrough.py

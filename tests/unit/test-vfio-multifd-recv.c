@@ -219,6 +219,7 @@ static void ring_init(TestRing *r, size_t max_transfer)
     r->commit_order = g_array_new(false, false, sizeof(uint64_t));
     g_assert_cmpint(vfio_migration_shmem_open_multi(&r->shmem, DATA_FD,
                      false, false, &ring_ops, r, &error_abort), ==, 1);
+    vfio_migration_shmem_set_name(r->shmem, "test-receiver");
     r->recv = vfio_multifd_recv_new();
     vfio_multifd_recv_set_shared(r->recv, r->shmem);
 }
@@ -372,6 +373,27 @@ static void job_join(ReceiveJob *job, bool success)
     qemu_sem_destroy(&job->done);
 }
 
+/*
+ * Wake without advancing the completed prefix until the worker has really
+ * entered its condition wait. This avoids testing scheduler timing by sleep.
+ * Call only while the test still holds the completed prefix at zero.
+ */
+static void wait_for_wait_stats(TestRing *r, VFIOMigrationShmemWait kind)
+{
+    int64_t deadline = g_get_monotonic_time() + 2 * G_USEC_PER_SEC;
+    VFIOMigrationShmemStats stats;
+
+    do {
+        vfio_multifd_recv_complete(r->recv, 0);
+        vfio_migration_shmem_get_stats(r->shmem, &stats);
+        if (stats.waits[kind].calls && stats.waits[kind].wait_ns) {
+            return;
+        }
+        g_usleep(1000);
+    } while (g_get_monotonic_time() < deadline);
+    g_error("Receive worker did not record its condition wait");
+}
+
 static void assert_consumed(TestRing *r, RingInput *first, size_t first_len,
                            RingInput *second, size_t second_len)
 {
@@ -388,6 +410,7 @@ static void test_exact(void)
 {
     TestRing r;
     RingInput *in;
+    VFIOMigrationShmemStats stats;
     uint64_t tag;
 
     ring_init(&r, 1024);
@@ -402,6 +425,12 @@ static void test_exact(void)
                                          sizeof(tag), &error_abort), ==, 0);
     g_assert_cmpuint(be64_to_cpu(tag), ==, NEXT_TAG);
     assert_consumed(&r, in, 3107, NULL, 0);
+    vfio_migration_shmem_get_stats(r.shmem, &stats);
+    g_assert_cmpuint(stats.shared_bytes, ==, 3107);
+    g_assert_cmpuint(stats.compat_bytes, ==, 0);
+    g_assert_cmpuint(stats.copied_bytes, ==, 0);
+    g_assert_cmpuint(stats.completed_leases, ==, r.commits);
+    g_assert_cmpuint(stats.peak_leases, ==, 1);
     input_free(in);
     ring_destroy(&r);
 }
@@ -431,6 +460,7 @@ static void test_reordered_parallel(void)
     TestRing r;
     RingInput *first, *second;
     ReceiveJob a, b;
+    VFIOMigrationShmemStats stats;
 
     ring_init(&r, 0);
     vfio_multifd_recv_ready(r.recv);
@@ -445,6 +475,10 @@ static void test_reordered_parallel(void)
     g_assert_cmpuint(r.commits, ==, 1);
     g_assert_cmpuint(g_array_index(r.commit_order, uint64_t, 0), ==, 2);
     g_assert_cmpuint(r.consumed->len, ==, 0);
+    vfio_migration_shmem_get_stats(r.shmem, &stats);
+    g_assert_cmpuint(stats.shared_bytes, ==, 128);
+    g_assert_cmpuint(stats.active_leases, ==, 1);
+    g_assert_cmpuint(stats.peak_leases, ==, 2);
     qemu_sem_post(&first->allow_read);
     job_join(&a, true);
     assert_consumed(&r, first, 128, second, 128);
@@ -467,6 +501,7 @@ static void test_multispan_admission(void)
     job_start(&a, &r, first, 0, 192);
     g_assert_cmpint(qemu_sem_timedwait(&first->read_entered, 2000), ==, 0);
     job_start(&b, &r, second, 1, 64);
+    wait_for_wait_stats(&r, VFIO_MIG_SHMEM_WAIT_RECV_ORDER);
     /* Index 1 must not reserve between index 0's first and final spans. */
     g_assert_cmpint(qemu_sem_timedwait(&second->read_entered, 30), ==, -1);
     qemu_sem_post(&first->allow_read);
@@ -489,6 +524,7 @@ static void test_cancel_gate(void)
     ring_init(&r, 0);
     in = input_new(&r, 128, 19);
     job_start(&job, &r, in, 0, 128);
+    wait_for_wait_stats(&r, VFIO_MIG_SHMEM_WAIT_RECV_READY);
     vfio_multifd_recv_abort(r.recv);
     job_join(&job, false);
     g_assert_cmpuint(r.reserves, ==, 0);
@@ -501,6 +537,7 @@ static void test_cancel_space(void)
     TestRing r;
     RingInput *in;
     ReceiveJob job;
+    VFIOMigrationShmemStats stats;
 
     ring_init(&r, 0);
     r.hold_consumer = true;
@@ -512,6 +549,11 @@ static void test_cancel_space(void)
     job_join(&job, false);
     g_assert_cmpuint(r.commits, ==, 1);
     g_assert_cmpuint(r.reserves, ==, 1);
+    vfio_migration_shmem_get_stats(r.shmem, &stats);
+    g_assert_cmpuint(stats.shared_bytes, ==, r.capacity);
+    g_assert_cmpuint(stats.driver_eagain, >, 0);
+    g_assert_cmpuint(stats.poll_calls, >, 0);
+    g_assert_cmpuint(stats.poll_wait_ns, >, 0);
     input_free(in);
     ring_destroy(&r);
 }
@@ -521,6 +563,7 @@ static void test_truncated(void)
     TestRing r;
     RingInput *in;
     Error *err = NULL;
+    VFIOMigrationShmemStats stats;
 
     ring_init(&r, 0);
     vfio_multifd_recv_ready(r.recv);
@@ -531,6 +574,10 @@ static void test_truncated(void)
     error_free(err);
     g_assert_cmpuint(r.commits, ==, 0);
     g_assert_cmpuint(r.consumed->len, ==, 0);
+    vfio_migration_shmem_get_stats(r.shmem, &stats);
+    g_assert_cmpuint(stats.shared_bytes, ==, 0);
+    g_assert_cmpuint(stats.abandoned_leases, ==, 1);
+    g_assert_cmpuint(stats.failed_leases, ==, 0);
     input_free(in);
     ring_destroy(&r);
 }
@@ -540,6 +587,7 @@ static void test_legacy_replay(void)
     TestRing r;
     RingInput *in;
     size_t len;
+    VFIOMigrationShmemStats stats;
 
     ring_init(&r, 0);
     vfio_multifd_recv_ready(r.recv);
@@ -548,25 +596,42 @@ static void test_legacy_replay(void)
     g_assert_true(vfio_multifd_recv_write(r.recv, QIO_CHANNEL_BUFFER(in)->data,
                                           len, &error_abort));
     assert_consumed(&r, in, len, NULL, 0);
+    vfio_migration_shmem_get_stats(r.shmem, &stats);
+    g_assert_cmpuint(stats.shared_bytes, ==, 0);
+    g_assert_cmpuint(stats.compat_bytes, ==, len);
+    g_assert_cmpuint(stats.copied_bytes, ==, len);
     input_free(in);
     ring_destroy(&r);
 }
 
-static void test_commit_error(void)
+static void test_commit_error(gconstpointer opaque)
 {
+    bool copied = GPOINTER_TO_INT(opaque);
     TestRing r;
     RingInput *in;
     Error *err = NULL;
+    VFIOMigrationShmemStats stats;
 
     ring_init(&r, 0);
     vfio_multifd_recv_ready(r.recv);
     r.fail_commit = true;
     in = input_new(&r, 128, 77);
-    g_assert_false(vfio_multifd_recv_read(r.recv, 0, QIO_CHANNEL(in), 128,
-                                          &err));
+    if (copied) {
+        g_assert_false(vfio_multifd_recv_write(r.recv,
+                         QIO_CHANNEL_BUFFER(in)->data, 128, &err));
+    } else {
+        g_assert_false(vfio_multifd_recv_read(r.recv, 0, QIO_CHANNEL(in), 128,
+                                              &err));
+    }
     g_assert_nonnull(err);
     error_free(err);
     g_assert_cmpuint(r.commits, ==, 0);
+    vfio_migration_shmem_get_stats(r.shmem, &stats);
+    g_assert_cmpuint(stats.shared_bytes, ==, 0);
+    g_assert_cmpuint(stats.compat_bytes, ==, 0);
+    g_assert_cmpuint(stats.copied_bytes, ==, copied ? 128 : 0);
+    g_assert_cmpuint(stats.failed_leases, ==, 1);
+    g_assert_cmpuint(stats.finish_errors, ==, 1);
     input_free(in);
     ring_destroy(&r);
 }
@@ -711,6 +776,7 @@ static void test_metadata_window(gconstpointer opaque)
     in = input_new(&r, 64, 99);
     in->block_once = true;
     job_start(&job, &r, in, RING_SLOTS, 64);
+    wait_for_wait_stats(&r, VFIO_MIG_SHMEM_WAIT_RECV_WINDOW);
     g_assert_cmpint(qemu_sem_timedwait(&in->read_entered, 30), ==, -1);
     g_assert_cmpuint(r.reserves, ==, RING_SLOTS);
     if (cancel) {
@@ -896,7 +962,10 @@ int main(int argc, char **argv)
     g_test_add_func("/vfio-multifd/recv/cancel-space", test_cancel_space);
     g_test_add_func("/vfio-multifd/recv/truncated", test_truncated);
     g_test_add_func("/vfio-multifd/recv/legacy-replay", test_legacy_replay);
-    g_test_add_func("/vfio-multifd/recv/commit-error", test_commit_error);
+    g_test_add_data_func("/vfio-multifd/recv/commit-error", GINT_TO_POINTER(0),
+                          test_commit_error);
+    g_test_add_data_func("/vfio-multifd/recv/replay-commit-error",
+                          GINT_TO_POINTER(1), test_commit_error);
     g_test_add_func("/vfio-multifd/recv/independent-vfs", test_independent_vfs);
     g_test_add_func("/vfio-multifd/recv/close-active", test_close_active);
     g_test_add_func("/vfio-multifd/recv/interrupted-reserve",

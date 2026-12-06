@@ -9,10 +9,12 @@
 #include "qemu/thread.h"
 #include "migration-shmem.h"
 #include "gim-mig-shmem.h"
+#include "trace.h"
 
 struct VFIOMigrationShmemLease {
     VFIOMigrationShmem *session;
     struct gim_mig_shmem_span span;
+    bool copied;
     QLIST_ENTRY(VFIOMigrationShmemLease) next;
 };
 
@@ -29,12 +31,15 @@ struct VFIOMigrationShmem {
     bool multi;
     bool failed;
     bool aborted;
+    bool enabled;
+    char *name;
     QemuMutex lock;
     unsigned refs;
     unsigned max_leases;
     unsigned nr_leases;
     QLIST_HEAD(, VFIOMigrationShmemLease) leases;
     VFIOMigrationShmemLease *single_lease;
+    VFIOMigrationShmemStats stats;
 };
 
 static int shmem_control(void *opaque, int fd, unsigned long cmd, void *arg)
@@ -97,9 +102,51 @@ static const VFIOMigrationShmemOps host_ops = {
     .duplicate = shmem_duplicate,
 };
 
+/* No references remain, so the counters are stable without taking the lock. */
+static void shmem_trace_stats(VFIOMigrationShmem *s)
+{
+    static const char *const wait_names[VFIO_MIG_SHMEM_WAIT_COUNT] = {
+        [VFIO_MIG_SHMEM_WAIT_SEND_WINDOW] = "send-window",
+        [VFIO_MIG_SHMEM_WAIT_SEND_DRAIN] = "send-drain",
+        [VFIO_MIG_SHMEM_WAIT_RECV_READY] = "recv-ready",
+        [VFIO_MIG_SHMEM_WAIT_RECV_WINDOW] = "recv-window",
+        [VFIO_MIG_SHMEM_WAIT_RECV_ORDER] = "recv-order",
+    };
+    const char *name = s->name ?: "unnamed";
+    VFIOMigrationShmemStats *stats = &s->stats;
+
+    trace_vfio_migration_shmem_summary(name, s->source, s->generation,
+                                       stats->shared_bytes, stats->compat_bytes,
+                                       stats->copied_bytes);
+    trace_vfio_migration_shmem_leases(name, s->source, s->generation,
+                                      stats->acquired_leases,
+                                      stats->completed_leases,
+                                      stats->peak_leases,
+                                      stats->abandoned_leases,
+                                      stats->failed_leases);
+    trace_vfio_migration_shmem_driver(name, s->source, s->generation,
+                                      stats->acquire_errors,
+                                      stats->finish_errors,
+                                      stats->driver_eagain,
+                                      stats->lease_limit_hits,
+                                      stats->precopy_empty);
+    trace_vfio_migration_shmem_poll(name, s->source, s->generation,
+                                    stats->poll_calls, stats->poll_timeouts,
+                                    stats->poll_errors, stats->poll_interrupts,
+                                    stats->poll_cancelled, stats->poll_wait_ns);
+    for (unsigned i = 0; i < VFIO_MIG_SHMEM_WAIT_COUNT; i++) {
+        trace_vfio_migration_shmem_wait(name, s->source, s->generation,
+                                        wait_names[i], stats->waits[i].calls,
+                                        stats->waits[i].wait_ns);
+    }
+}
+
 static void shmem_destroy(VFIOMigrationShmem *s)
 {
     assert(!s->refs && !s->nr_leases);
+    if (s->enabled) {
+        shmem_trace_stats(s);
+    }
     if (s->data_fd >= 0) {
         s->ops->close(s->opaque, s->data_fd);
     }
@@ -110,6 +157,7 @@ static void shmem_destroy(VFIOMigrationShmem *s)
         s->ops->close(s->opaque, s->buffer_fd);
     }
     qemu_mutex_destroy(&s->lock);
+    g_free(s->name);
     g_free(s);
 }
 
@@ -270,6 +318,7 @@ static int shmem_open(VFIOMigrationShmem **out, int data_fd,
         error_setg_errno(errp, -ret, "Failed to enable VFIO shared migration");
         goto fail;
     }
+    s->enabled = true;
     *out = s;
     return 1;
 
@@ -306,6 +355,46 @@ unsigned vfio_migration_shmem_max_leases(VFIOMigrationShmem *s)
     return s->max_leases;
 }
 
+void vfio_migration_shmem_set_name(VFIOMigrationShmem *s, const char *name)
+{
+    QEMU_LOCK_GUARD(&s->lock);
+
+    assert(!s->name && name);
+    s->name = g_strdup(name);
+    trace_vfio_migration_shmem_session(s->name, s->source, s->generation,
+                                       s->multi, s->mapping_size,
+                                       s->max_transfer, s->max_leases);
+}
+
+void vfio_migration_shmem_get_stats(VFIOMigrationShmem *s,
+                                   VFIOMigrationShmemStats *stats)
+{
+    QEMU_LOCK_GUARD(&s->lock);
+
+    *stats = s->stats;
+    stats->active_leases = s->nr_leases;
+}
+
+void vfio_migration_shmem_account_wait(VFIOMigrationShmem *s,
+                                      VFIOMigrationShmemWait kind,
+                                      uint64_t wait_ns)
+{
+    assert((unsigned)kind < VFIO_MIG_SHMEM_WAIT_COUNT);
+    if (s) {
+        QEMU_LOCK_GUARD(&s->lock);
+
+        s->stats.waits[kind].calls++;
+        s->stats.waits[kind].wait_ns += wait_ns;
+    }
+}
+
+void vfio_migration_shmem_lease_mark_copied(VFIOMigrationShmemLease *lease)
+{
+    /* The caller exclusively owns this lease until finish consumes it. */
+    assert(!lease->session->source && !lease->copied);
+    lease->copied = true;
+}
+
 int vfio_migration_shmem_acquire_lease(VFIOMigrationShmem *s, size_t max_size,
                                       VFIOMigrationShmemLease **out,
                                       uint8_t **buf, size_t *size)
@@ -330,6 +419,7 @@ int vfio_migration_shmem_acquire_lease(VFIOMigrationShmem *s, size_t max_size,
         return -EIO;
     }
     if (s->nr_leases == s->max_leases) {
+        s->stats.lease_limit_hits++;
         return s->multi ? -EAGAIN : -EBUSY;
     }
     if (!requested) {
@@ -339,8 +429,12 @@ int vfio_migration_shmem_acquire_lease(VFIOMigrationShmem *s, size_t max_size,
                          s->source ? GIM_MIG_SHMEM_PEEK : GIM_MIG_SHMEM_RESERVE,
                          &span);
     if (ret < 0) {
-        if (ret != -EAGAIN && ret != -EINTR &&
-            !(ret == -ENOMSG && s->source)) {
+        if (ret == -EAGAIN) {
+            s->stats.driver_eagain++;
+        } else if (ret == -ENOMSG && s->source) {
+            s->stats.precopy_empty++;
+        } else if (ret != -EINTR) {
+            s->stats.acquire_errors++;
             s->failed = true;
         }
         return ret;
@@ -369,6 +463,8 @@ int vfio_migration_shmem_acquire_lease(VFIOMigrationShmem *s, size_t max_size,
     lease->span = span;
     QLIST_INSERT_HEAD(&s->leases, lease, next);
     s->nr_leases++;
+    s->stats.acquired_leases++;
+    s->stats.peak_leases = MAX(s->stats.peak_leases, s->nr_leases);
     s->refs++;
     *out = lease;
     *buf = s->mapping + span.offset;
@@ -376,6 +472,7 @@ int vfio_migration_shmem_acquire_lease(VFIOMigrationShmem *s, size_t max_size,
     return 1;
 
 invalid:
+    s->stats.acquire_errors++;
     s->failed = true;
     return -EINVAL;
 }
@@ -407,8 +504,24 @@ int vfio_migration_shmem_finish_lease(VFIOMigrationShmemLease **lp,
                                          GIM_MIG_SHMEM_COMMIT,
                              &lease->span);
         if (ret < 0) {
+            s->stats.finish_errors++;
             s->failed = true;
         }
+    }
+    if (lease->copied) {
+        s->stats.copied_bytes += lease->span.length;
+    }
+    if (!ret) {
+        s->stats.completed_leases++;
+        if (lease->copied) {
+            s->stats.compat_bytes += lease->span.length;
+        } else {
+            s->stats.shared_bytes += lease->span.length;
+        }
+    } else if (ret == -ECANCELED) {
+        s->stats.abandoned_leases++;
+    } else {
+        s->stats.failed_leases++;
     }
     QLIST_REMOVE(lease, next);
     s->nr_leases--;
@@ -445,20 +558,36 @@ int vfio_migration_shmem_finish(VFIOMigrationShmem *s)
 
 int vfio_migration_shmem_wait(VFIOMigrationShmem *s, int timeout_ms)
 {
+    int64_t start;
+    uint64_t wait_ns;
     int ret;
 
     /* The caller owns a reference throughout this bounded poll. */
     WITH_QEMU_LOCK_GUARD(&s->lock) {
         if (s->aborted) {
+            s->stats.poll_cancelled++;
             return -ECANCELED;
         }
         if (s->failed) {
             return -EIO;
         }
     }
+    /* Read the monotonic clock only when actually entering the slow path. */
+    start = g_get_monotonic_time();
     ret = s->ops->wait(s->opaque, s->data_fd, s->source, timeout_ms);
+    wait_ns = (g_get_monotonic_time() - start) * 1000;
     WITH_QEMU_LOCK_GUARD(&s->lock) {
+        s->stats.poll_calls++;
+        s->stats.poll_wait_ns += wait_ns;
+        if (!ret) {
+            s->stats.poll_timeouts++;
+        } else if (ret == -EINTR) {
+            s->stats.poll_interrupts++;
+        } else if (ret < 0) {
+            s->stats.poll_errors++;
+        }
         if (s->aborted) {
+            s->stats.poll_cancelled++;
             return -ECANCELED;
         }
     }

@@ -193,6 +193,52 @@ and reacquire BQL inside those calls. Cancellation responsiveness while an
 unrelated RAM completion holds those existing locks remains subject to the
 original RAM migration behavior.
 
+Session statistics
+------------------
+
+The backend records payload bytes, lease occupancy, driver retries and actual
+waits per device, direction and session generation. Counters use the existing
+backend lock; monotonic clock reads occur only when entering a driver poll or
+condition wait. Session summary events are emitted when the last backend
+reference is released, after all borrowed mappings have been returned.
+
+Enable the log trace backend on each QEMU process with:
+
+.. code-block:: shell
+
+   -trace 'enable=vfio_migration_shmem_*,file=/tmp/vfio-source.log'
+
+Use a different log file for each source or destination process. Convert one or
+more process logs to JSON or CSV with:
+
+.. code-block:: shell
+
+   python3 scripts/vfio-shmem-report.py \
+       /tmp/vfio-source.log /tmp/vfio-target.log \
+       --require-complete --output /tmp/vfio-summary.json
+   python3 scripts/vfio-shmem-report.py \
+       /tmp/vfio-source.log /tmp/vfio-target.log \
+       --format csv --output /tmp/vfio-summary.csv
+
+``shared_bytes`` counts payload completed through the shared path;
+``compat_bytes`` counts successfully committed legacy replay payload.
+``copied_bytes`` counts the replay memcpy even when its subsequent COMMIT fails.
+These counters exclude packet headers and device configuration. A shared path
+can still copy a QEMUFile prefetched prefix or use TLS internal buffers.
+
+Lease statistics distinguish successful, abandoned and failed completions and
+record peak occupancy. Driver EAGAIN, the QEMU lease limit and temporary pre-copy
+exhaustion have separate counters. Poll statistics distinguish timeouts,
+interruptions, errors and cancellation. Condition waits are classified as
+send-window, send-drain, recv-ready, recv-window or recv-order.
+
+Wait times sum thread waits, including reacquisition of their condition lock;
+concurrent waits can overlap. An abandoned lease is an operation outcome, not a
+VM cancellation counter. ``complete_statistics`` means all expected trace
+records were collected; use QMP migration status to determine the VM outcome.
+Abrupt process death can leave partial statistics, reported explicitly by the
+parser. ``--require-complete`` rejects such input.
+
 Validation
 ----------
 
@@ -213,7 +259,7 @@ configuration boundaries arriving before or after invalid waiting packets.
 The SYNC progress models distinguish an inconsistent barrier schedule from
 consistent dispatch cuts; they complement execution tests of the real channels.
 
-The final software test run on the QEMU v11.1.4 base passed all 93 cases:
+The software test run on the QEMU v11.1.4 base passed all 105 C cases:
 
 .. list-table:: Software regression results
    :header-rows: 1
@@ -221,15 +267,20 @@ The final software test run on the QEMU v11.1.4 base passed all 93 cases:
    * - Test
      - Passed cases
    * - Shared-buffer backend
-     - 21
+     - 24
    * - Multifd device-state sender
      - 7
    * - Multifd receiver and progress models
-     - 20
+     - 21
+   * - Shared transport integration simulation
+     - 8
    * - QEMUFile
      - 20
    * - Existing VMState tests
      - 25
+
+Seven Python report tests also passed, covering interleaved sessions, exact
+64-bit counters, CSV units, incomplete records and malformed input.
 
 The receiver progress models include the older inconsistent-SYNC counterexample
 and 17,920 consistent-cut schedules. A full ``qemu-system-x86_64`` build with
@@ -247,11 +298,37 @@ stream and RAM restoration. A separate AF_INET loopback check, described below,
 exercises real multifd with a running guest and QMP over stdio. GPU DMA, firmware
 recovery and GPU live-migration performance remain hardware validation items.
 
-Multifd execution check
-~~~~~~~~~~~~~~~~~~~~~~
+Shared transport integration simulation
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-``tests/migration-shmem-smoke.py`` passed a TCG regression over two TCP multifd
-channels. A small x86 BIOS continuously increments a RAM counter while a
+``tests/unit/test-vfio-migration-shmem-integration`` links the production shared
+backend, device-state submission/packet/completion code and ordered receiver
+helper. An independent ioctl provider uses real memfd pages with separate
+driver and userspace mappings, absolute byte counters and a GLib lease queue.
+It substitutes the GPU/driver and multifd channel scheduler. QIOChannel sends
+and receives real socket data in writes of at most 113 bytes and reads of at
+most 97 bytes.
+
+Eight cases cover two/four channels, deterministic out-of-order completion,
+ring wrap and multi-span receive, transient retry, legacy replay, cancellation,
+partial-write failure, submission rejection and successful fresh-session retry.
+They verify borrowed source addresses, mapped destination addresses, bounded
+outstanding ranges, retained mappings until late completion, exact payload
+bytes and SHA-256. Deadlines bound all thread progress checks.
+
+This executes the userspace components together. Global multifd SYNC, VMState,
+kernel session/kref lifetime, GPU DMA and WC memory behavior have separate
+execution or hardware checks. Set ``QEMU_VFIO_TEST_TRACE`` to an absolute log
+path to capture actual production session events from this test; this option
+requires the log trace backend.
+
+Multifd execution matrix
+~~~~~~~~~~~~~~~~~~~~~~~
+
+``tests/migration-shmem-smoke.py`` passed five TCG configurations: one TCP
+multifd channel, four channels, four channels with TLS PSK, four channels with
+zlib, and four channels with TLS PSK plus zstd. A small x86 BIOS continuously
+increments a RAM counter while a
 deterministic 16 MiB RAM region is migrated. The test checks byte-for-byte
 equality and SHA-256 after migration and confirms that the destination counter
 continues advancing.
@@ -259,9 +336,14 @@ continues advancing.
 The cancellation case suspends the destination process while migration is
 active, cancels at the source, and verifies that the source guest remains
 active. It then migrates that same source process to a new destination and
-repeats the payload and running-counter checks. This exercises the common
-multifd transport, synchronization, cancellation and repeated-migration paths;
-the guest has no VFIO device.
+repeats the payload and running-counter checks. A second failure case kills the
+destination during migration, checks source recovery, then migrates the same
+source process successfully again. Five outcomes per configuration produced
+25 passing outcomes, including 15 complete 16 MiB payload comparisons.
+
+This exercises the common multifd transport, synchronization, cancellation and
+repeated-migration paths. The guest has no VFIO device. Compression cases cover
+RAM multifd; VFIO device-state multifd still requires compression ``none``.
 
 Run the regression against the built binary with:
 
@@ -271,10 +353,42 @@ Run the regression against the built binary with:
        --qemu build/qemu-system-x86_64 \
        --work-dir /tmp/qemu-multifd-smoke
 
-The script enables only the ``multifd`` capability and sets two channels.
+The script enables the ``multifd`` capability and defaults to two channels.
+Use ``--channels 4``, ``--tls`` and ``--compression none|zlib|zstd`` to select
+the matrix variants. TLS credentials are generated locally for each test run.
 ``send-switchover-start`` retains its normal default of ``true``. It creates
 its own BIOS and independent source/destination RAM backing files, and closes
 all QEMU processes when each case finishes.
+
+Fork software acceptance
+~~~~~~~~~~~~~~~~~~~~~~~~
+
+The fork's ``.github/workflows/vfio-shmem.yml`` runs only when the repository is
+``taifuer/qemu``. It uses a read-only token and checks out the companion ABI from
+a fixed commit of ``taifuer/MxGPU-Virtualization``. It does not write to either
+repository. The inherited mirror workflow that automatically closed pull
+requests is removed from this branch.
+
+The workflow compiles with ``-Werror``, checks 32/64-bit ABI layout and byte
+identity, runs the six C test programs, the report parser tests and real trace
+report conversion, and executes the five TCG configurations. Seven existing
+migration qtests additionally cover URI/channel addressing, cancellation, zlib,
+zstd and matching/mismatched TLS PSK. The runner requests the full qtest registry
+and rejects empty or entirely skipped test selections. Logs and JSON/CSV results
+are retained for 14 days; RAM files and TLS credentials are excluded.
+
+After configuring with GnuTLS, zstd and the log trace backend, run:
+
+.. code-block:: shell
+
+   python3 scripts/ci/check-vfio-shmem-abi.py \
+       --peer-header ../MxGPU-Virtualization/gim/inc/gim_mig_shmem.h
+   python3 scripts/ci/run-vfio-shmem-tests.py \
+       --build-dir build --output-dir build/vfio-shmem-results --qtest
+
+Omit ``--qtest`` where AF_UNIX listeners are unavailable. All other checks use
+socket pairs, AF_INET or stdio and were executed locally. The hosted workflow
+provides the AF_UNIX environment needed by the existing qtest framework.
 
 Main-channel file check
 ~~~~~~~~~~~~~~~~~~~~~~~

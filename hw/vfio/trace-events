@@ -151,6 +151,16 @@ vfio_migration_shmem_setup(const char *name, bool source, bool enabled) " (%s) s
 vfio_migration_shmem_recover(const char *name, int error, const char *state) " (%s) error %d recover %s"
 vfio_migration_shmem_reuse(const char *name, const char *state) " (%s) reuse session for %s"
 vfio_migration_shmem_transfer(const char *name, bool source, uint64_t size) " (%s) source %d size %"PRIu64
+
+# migration-shmem.c: session configuration and final-reference totals
+vfio_migration_shmem_session(const char *name, bool source, uint64_t generation, bool multi, uint64_t ring_size, uint64_t max_transfer, unsigned max_leases) " (%s) source=%d generation=%"PRIu64" multi=%d ring_size=%"PRIu64" max_transfer=%"PRIu64" max_leases=%u"
+vfio_migration_shmem_summary(const char *name, bool source, uint64_t generation, uint64_t shared_bytes, uint64_t compat_bytes, uint64_t copied_bytes) " (%s) source=%d generation=%"PRIu64" shared_bytes=%"PRIu64" compat_bytes=%"PRIu64" copied_bytes=%"PRIu64
+vfio_migration_shmem_leases(const char *name, bool source, uint64_t generation, uint64_t acquired, uint64_t completed, unsigned peak, uint64_t abandoned, uint64_t failed) " (%s) source=%d generation=%"PRIu64" acquired=%"PRIu64" completed=%"PRIu64" peak=%u abandoned=%"PRIu64" failed=%"PRIu64
+vfio_migration_shmem_driver(const char *name, bool source, uint64_t generation, uint64_t acquire_errors, uint64_t finish_errors, uint64_t eagain, uint64_t lease_limit, uint64_t precopy_empty) " (%s) source=%d generation=%"PRIu64" acquire_errors=%"PRIu64" finish_errors=%"PRIu64" eagain=%"PRIu64" lease_limit=%"PRIu64" precopy_empty=%"PRIu64
+vfio_migration_shmem_poll(const char *name, bool source, uint64_t generation, uint64_t calls, uint64_t timeouts, uint64_t errors, uint64_t interrupts, uint64_t cancelled, uint64_t wait_ns) " (%s) source=%d generation=%"PRIu64" calls=%"PRIu64" timeouts=%"PRIu64" errors=%"PRIu64" interrupts=%"PRIu64" cancelled=%"PRIu64" wait_ns=%"PRIu64
+vfio_migration_shmem_wait(const char *name, bool source, uint64_t generation, const char *reason, uint64_t calls, uint64_t wait_ns) " (%s) source=%d generation=%"PRIu64" reason=%s calls=%"PRIu64" wait_ns=%"PRIu64
+
+# migration.c / migration-multifd.c
 vfio_load_bufs_thread_start(const char *name) " (%s)"
 vfio_load_bufs_thread_end(const char *name) " (%s)"
 vfio_load_cleanup(const char *name) " (%s)"

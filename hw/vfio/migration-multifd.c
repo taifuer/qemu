@@ -889,13 +889,19 @@ static void vfio_multifd_shared_send_done(void *opaque, int status)
 }
 
 static int vfio_multifd_shared_send_wait(VFIOMultifdSharedSend *send,
-                                        unsigned limit)
+                                        unsigned limit,
+                                        VFIOMigrationShmemWait kind)
 {
     QEMU_LOCK_GUARD(&send->mutex);
 
     while (send->pending >= limit && !send->error &&
            !multifd_device_state_save_thread_should_exit()) {
+        int64_t start = g_get_monotonic_time();
+
         qemu_cond_timedwait(&send->cond, &send->mutex, 50);
+        vfio_migration_shmem_account_wait(send->shmem, kind,
+                                          (g_get_monotonic_time() - start) *
+                                          1000);
     }
     if (send->error) {
         return send->error;
@@ -927,7 +933,8 @@ static bool vfio_multifd_save_shared(SaveCompletePrecopyThreadData *d,
         uint8_t *buf;
         size_t size;
 
-        ret = vfio_multifd_shared_send_wait(&send, window);
+        ret = vfio_multifd_shared_send_wait(&send, window,
+                                            VFIO_MIG_SHMEM_WAIT_SEND_WINDOW);
         if (ret) {
             break;
         }
@@ -982,7 +989,8 @@ static bool vfio_multifd_save_shared(SaveCompletePrecopyThreadData *d,
     }
 
     if (!ret) {
-        ret = vfio_multifd_shared_send_wait(&send, 1);
+        ret = vfio_multifd_shared_send_wait(&send, 1,
+                                            VFIO_MIG_SHMEM_WAIT_SEND_DRAIN);
     }
     if (ret) {
         vfio_migration_shmem_abort(send.shmem);
@@ -991,7 +999,13 @@ static bool vfio_multifd_save_shared(SaveCompletePrecopyThreadData *d,
     /* Abort wakes I/O; all accepted jobs must complete before we return. */
     qemu_mutex_lock(&send.mutex);
     while (send.pending) {
+        int64_t start = g_get_monotonic_time();
+
         qemu_cond_wait(&send.cond, &send.mutex);
+        vfio_migration_shmem_account_wait(send.shmem,
+                                          VFIO_MIG_SHMEM_WAIT_SEND_DRAIN,
+                                          (g_get_monotonic_time() - start) *
+                                          1000);
     }
     ret = ret ?: send.error;
     qemu_mutex_unlock(&send.mutex);

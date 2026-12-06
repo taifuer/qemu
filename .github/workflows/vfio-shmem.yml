@@ -1,0 +1,70 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+name: VFIO shared migration
+
+on:
+  push:
+    branches: [feature/vfio-migration-shmem]
+  pull_request:
+    branches: [feature/vfio-migration-shmem]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: vfio-shmem-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  software:
+    if: github.repository == 'taifuer/qemu'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Read the companion ABI
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: taifuer/MxGPU-Virtualization
+          ref: 1a591594e2e9e773de4b5e5eb32c86807c55622b
+          path: .ci-amd
+          persist-credentials: false
+          sparse-checkout: gim/inc
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential gcc-multilib ninja-build pkg-config \
+            python3 python3-venv libglib2.0-dev libpixman-1-dev \
+            libgnutls28-dev libzstd-dev zlib1g-dev
+      - name: Check the shared ABI
+        run: |
+          python3 scripts/ci/check-vfio-shmem-abi.py \
+            --peer-header .ci-amd/gim/inc/gim_mig_shmem.h
+      - name: Configure
+        run: |
+          ./configure --target-list=x86_64-softmmu \
+            --without-default-features --enable-tcg --enable-kvm \
+            --enable-tools --enable-gnutls --enable-zstd \
+            --enable-trace-backends=log --disable-rust --disable-docs \
+            --enable-werror
+      - name: Build and run software acceptance
+        run: |
+          python3 scripts/ci/run-vfio-shmem-tests.py \
+            --build-dir build --output-dir build/vfio-shmem-results --qtest
+      - name: Save test logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: vfio-shmem-software
+          if-no-files-found: ignore
+          retention-days: 14
+          path: |
+            build/vfio-shmem-results/*.json
+            build/vfio-shmem-results/*.csv
+            build/vfio-shmem-results/*.log
+            build/vfio-shmem-results/smoke-*/*.stderr
+            build/meson-logs/meson-log.txt
+            build/config.log

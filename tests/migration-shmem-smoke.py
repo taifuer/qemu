@@ -5,8 +5,9 @@
 This test exercises real QEMU migration, not VFIO or GPU DMA. It needs no disk
 image, guest OS, KVM or Unix-domain listener. A tiny x86 BIOS updates a RAM
 counter while a deterministic 16 MiB region migrates over two TCP channels.
-It also cancels with the destination stopped, then migrates the same source
-again. Run with --qemu /path/to/qemu-system-x86_64.
+It also cancels with the destination stopped and injects a peer disconnect,
+then retries each migration from the same source. Optional TLS and compression
+exercise the public transport combinations. Run with --qemu /path/to/qemu.
 """
 
 import argparse
@@ -32,7 +33,9 @@ COUNTER_OFFSET = 0x7000
 
 class VM:
     def __init__(self, binary, directory, name, bios, payload=None,
-                 incoming=False):
+                 incoming=False, channels=2, compression="none", tls_dir=None):
+        self.parameters = {"channels": channels, "compression": compression,
+                           "tls": tls_dir is not None}
         self.memory = directory / (name + ".ram")
         with self.memory.open("wb") as stream:
             stream.truncate(RAM_SIZE)
@@ -64,8 +67,18 @@ class VM:
                 "capabilities": [
                     {"capability": "multifd", "state": True},
                 ]})
-            self.qmp("migrate-set-parameters", {
-                "multifd-channels": 2, "max-bandwidth": 256 << 20})
+            parameters = {"multifd-channels": channels,
+                          "multifd-compression": compression,
+                          "max-bandwidth": 256 << 20}
+            if tls_dir is not None:
+                credentials = {"qom-type": "tls-creds-psk", "id": "tls0",
+                               "endpoint": "server" if incoming else "client",
+                               "dir": str(tls_dir)}
+                if not incoming:
+                    credentials["username"] = "qemu"
+                self.qmp("object-add", credentials)
+                parameters["tls-creds"] = "tls0"
+            self.qmp("migrate-set-parameters", parameters)
         except Exception:
             self.close()
             raise
@@ -174,7 +187,12 @@ def verify_payload(destination, expected):
     return hashlib.sha256(restored).hexdigest()
 
 
-def complete(source, destination, payload):
+def report(source, case, result, **details):
+    print(json.dumps({"case": case, "result": result,
+                      **source.parameters, **details}), flush=True)
+
+
+def complete(source, destination, payload, case):
     uri = listen(destination)
     source.qmp("migrate", {"uri": uri})
     status = wait_status(source, {"completed"})
@@ -185,12 +203,13 @@ def complete(source, destination, payload):
         time.sleep(0.02)
     counters = destination.verify_running()
     digest = verify_payload(destination, payload)
-    print(json.dumps({"result": "completed", "sha256": digest,
-                      "payload_bytes": len(payload), "counter": counters,
-                      "total_time_ms": status.get("total-time")}), flush=True)
+    report(source, case, "completed", sha256=digest,
+           payload_bytes=len(payload), counter=counters,
+           total_time_ms=status.get("total-time"),
+           downtime_ms=status.get("downtime"))
 
 
-def run(binary, directory):
+def run(binary, directory, channels=2, compression="none", tls=False):
     directory.mkdir(parents=True, exist_ok=True)
     bios = bytearray(b"\xff" * 65536)
     # cli; DS=SS=0; SP=0x8000; loop: inc dword [0x7000]; jmp loop
@@ -200,19 +219,29 @@ def run(binary, directory):
     bios_path = directory / "counter-bios.bin"
     bios_path.write_bytes(bios)
     payload = random.Random(0x5646494f).randbytes(PAYLOAD_SIZE)
+    tls_dir = None
+    if tls:
+        tls_dir = directory / "tls"
+        tls_dir.mkdir(mode=0o700, exist_ok=True)
+        psk = tls_dir / "keys.psk"
+        psk.write_text("qemu:" + os.urandom(32).hex() + "\n")
+        psk.chmod(0o600)
 
-    with VM(binary, directory, "normal-source", bios_path, payload) as source:
+    def vm(name, data=None, incoming=False):
+        return VM(binary, directory, name, bios_path, data,
+                  incoming=incoming, channels=channels,
+                  compression=compression, tls_dir=tls_dir)
+
+    with vm("normal-source", payload) as source:
         source.qmp("cont")
         source.verify_running()
-        with VM(binary, directory, "normal-target", bios_path,
-                incoming=True) as destination:
-            complete(source, destination, payload)
+        with vm("normal-target", incoming=True) as destination:
+            complete(source, destination, payload, "normal")
 
-    with VM(binary, directory, "retry-source", bios_path, payload) as source:
+    with vm("retry-source", payload) as source:
         source.qmp("cont")
         source.verify_running()
-        with VM(binary, directory, "cancel-target", bios_path,
-                incoming=True) as destination:
+        with vm("cancel-target", incoming=True) as destination:
             source.qmp("migrate-set-parameters", {"max-bandwidth": 64 << 10})
             uri = listen(destination)
             source.qmp("migrate", {"uri": uri})
@@ -225,26 +254,47 @@ def run(binary, directory):
             source.qmp("migrate_cancel", timeout=10)
             wait_status(source, {"cancelled"}, timeout=10)
             counters = source.verify_running()
-            print(json.dumps({"result": "cancelled",
-                              "cancel_ms": round(
-                                  (time.monotonic() - start) * 1000, 1),
-                              "source_counter": counters}), flush=True)
-        with VM(binary, directory, "retry-target", bios_path,
-                incoming=True) as destination:
-            complete(source, destination, payload)
+            report(source, "paused-peer-cancel", "cancelled",
+                   cancel_ms=round((time.monotonic() - start) * 1000, 1),
+                   source_counter=counters)
+        with vm("retry-target", incoming=True) as destination:
+            complete(source, destination, payload, "retry-after-cancel")
+
+    with vm("disconnect-source", payload) as source:
+        source.qmp("cont")
+        source.verify_running()
+        with vm("disconnect-target", incoming=True) as destination:
+            source.qmp("migrate-set-parameters", {"max-bandwidth": 64 << 10})
+            source.qmp("migrate", {"uri": listen(destination)})
+            wait_status(source, {"active"})
+            destination.process.kill()
+            destination.process.wait(timeout=5)
+            status = wait_status(source, {"failed"}, timeout=10)
+            report(source, "peer-disconnect", "failed-as-expected",
+                   source_counter=source.verify_running(),
+                   error=status.get("error-desc"))
+        source.qmp("migrate-set-parameters", {"max-bandwidth": 256 << 20})
+        with vm("disconnect-retry-target", incoming=True) as destination:
+            complete(source, destination, payload, "retry-after-disconnect")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--qemu", type=Path, required=True)
     parser.add_argument("--work-dir", type=Path)
+    parser.add_argument("--channels", type=int, choices=range(1, 17), default=2)
+    parser.add_argument("--compression", choices=("none", "zlib", "zstd"),
+                        default="none")
+    parser.add_argument("--tls", action="store_true",
+                        help="use generated test-only TLS PSK credentials")
     args = parser.parse_args()
     binary = args.qemu.resolve()
     if args.work_dir:
-        run(binary, args.work_dir.resolve())
+        run(binary, args.work_dir.resolve(), args.channels,
+            args.compression, args.tls)
     else:
         with tempfile.TemporaryDirectory(prefix="qemu-multifd-smoke-") as path:
-            run(binary, Path(path))
+            run(binary, Path(path), args.channels, args.compression, args.tls)
 
 
 if __name__ == "__main__":
